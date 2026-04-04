@@ -64,6 +64,11 @@ def save_crypto_state(
         "device_cache": _serialize_device_cache(
             crypto_manager._device_cache
         ),
+        "cross_signing": (
+            crypto_manager.cross_signing.to_dict()
+            if crypto_manager.cross_signing else None
+        ),
+        "trust_store": crypto_manager.trust_store.to_dict(),
     }
 
     encrypted = pickle_data(state, passphrase=password)
@@ -150,6 +155,15 @@ def restore_crypto_manager(state: dict):
                 curve25519_key=dev_data["curve25519_key"],
                 ed25519_key=dev_data["ed25519_key"],
             )
+
+    # Restore cross-signing keys
+    from matrix_client.crypto.cross_signing import CrossSigningKeys, TrustStore
+    cs_data = state.get("cross_signing")
+    if cs_data:
+        cm.cross_signing = CrossSigningKeys.from_dict(cs_data)
+    trust_data = state.get("trust_store")
+    if trust_data:
+        cm.trust_store = TrustStore.from_dict(trust_data)
 
     return cm
 

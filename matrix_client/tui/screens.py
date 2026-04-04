@@ -133,6 +133,9 @@ class MainScreen(Screen):
         self._set_status("Syncing...")
         if self.app.matrix and self.app.matrix.api:
             self.app.matrix.api._on_status = self._set_status
+        # Wire verification event callback for incoming verifications
+        if self.app.matrix:
+            self.app.matrix.on_verification_event = self._on_verification_event
         # Populate room list from initial sync state
         await self._refresh_room_list()
         # Show status view by default
@@ -265,6 +268,10 @@ class MainScreen(Screen):
             "msg": self._cmd_msg,
             "fingerprint": self._cmd_fingerprint,
             "fp": self._cmd_fingerprint,
+            "verify": self._cmd_verify,
+            "confirm": self._cmd_confirm,
+            "cancel": self._cmd_cancel,
+            "trust": self._cmd_trust,
             "help": self._cmd_help,
         }
 
@@ -373,6 +380,121 @@ class MainScreen(Screen):
         ]
         self._system("\n".join(lines))
 
+    async def _cmd_verify(self, arg: str) -> None:
+        """Start SAS verification with a user's device."""
+        client = self.app.matrix
+        if not client.crypto:
+            self._system("E2EE not enabled.")
+            return
+        if not arg:
+            self._system("Usage: /verify @user:server")
+            return
+
+        # Find their devices
+        user_id = arg.strip()
+        devices = client.crypto.get_devices_for_user(user_id)
+        if not devices:
+            # Query first
+            try:
+                resp = await client.api.query_keys([user_id])
+                client.crypto.update_device_cache(resp)
+                devices = client.crypto.get_devices_for_user(user_id)
+            except Exception as e:
+                self._system(f"Failed to query devices: {e}")
+                return
+
+        if not devices:
+            self._system(f"No devices found for {user_id}")
+            return
+
+        # Pick first device
+        dev_id = list(devices.keys())[0]
+        self._system(f"Starting verification with {user_id} device {dev_id}...")
+
+        # Set up verification event callback
+        def on_verify_event(event_type, sas):
+            if event_type == "emoji_ready" and sas and sas.emoji:
+                emoji_str = "  ".join(
+                    f"{e} {name}" for e, name in sas.emoji
+                )
+                self._system(f"Verify emoji:\n  {emoji_str}")
+                self._system(f"If these match, type /confirm {sas.transaction_id}")
+                self._system(f"If they don't match, type /cancel {sas.transaction_id}")
+            elif event_type == "done":
+                self._system(f"Verification complete! {user_id} is now verified.")
+            elif event_type == "cancelled":
+                self._system("Verification cancelled.")
+            elif event_type == "mac_failed":
+                self._system("Verification failed: MAC mismatch.")
+            elif event_type == "accepted" and sas and sas.emoji:
+                emoji_str = "  ".join(
+                    f"{e} {name}" for e, name in sas.emoji
+                )
+                self._system(f"Verification request from {user_id}:")
+                self._system(f"Verify emoji:\n  {emoji_str}")
+                self._system(f"Type /confirm {sas.transaction_id} or /cancel {sas.transaction_id}")
+
+        client.on_verification_event = on_verify_event
+
+        try:
+            sas = await client.start_verification(user_id, dev_id)
+            self._system(f"Verification started (txn: {sas.transaction_id[:16]}...)")
+            self._system("Waiting for other device to accept...")
+        except Exception as e:
+            self._system(f"Failed to start verification: {e}")
+
+    async def _cmd_confirm(self, arg: str) -> None:
+        """Confirm emoji match for a verification."""
+        client = self.app.matrix
+        if not arg:
+            # Find the active verification
+            txns = list(client._verifications.keys())
+            if not txns:
+                self._system("No active verification. Use /verify first.")
+                return
+            arg = txns[0]
+        try:
+            await client.confirm_verification(arg.strip())
+            self._system("Confirmed. Waiting for other device...")
+        except Exception as e:
+            self._system(f"Failed to confirm: {e}")
+
+    async def _cmd_cancel(self, arg: str) -> None:
+        """Cancel an active verification."""
+        client = self.app.matrix
+        if not arg:
+            txns = list(client._verifications.keys())
+            if not txns:
+                self._system("No active verification.")
+                return
+            arg = txns[0]
+        try:
+            await client.cancel_verification(arg.strip())
+            self._system("Verification cancelled.")
+        except Exception as e:
+            self._system(f"Failed to cancel: {e}")
+
+    async def _cmd_trust(self, arg: str) -> None:
+        """Show trust state for devices."""
+        client = self.app.matrix
+        if not client.crypto:
+            self._system("E2EE not enabled.")
+            return
+
+        user_id = arg.strip() if arg else client.user_id
+        devices = client.crypto.get_devices_for_user(user_id)
+        if not devices:
+            self._system(f"No known devices for {user_id}")
+            return
+
+        lines = [f"Devices for {user_id}:"]
+        for dev_id, dev in devices.items():
+            verified = client.crypto.is_device_verified(user_id, dev_id)
+            status = "verified" if verified else "UNVERIFIED"
+            fp = _format_fingerprint(dev.ed25519_key)
+            lines.append(f"  {dev_id}: [{status}] {fp[:23]}...")
+        self._system("\n".join(lines))
+
     async def _cmd_nick(self, arg: str) -> None:
         if not arg:
             self._system("Usage: /nick <display_name>")
@@ -412,6 +534,10 @@ class MainScreen(Screen):
             "  /nick <name>      — Set your display name\n"
             "  /rooms            — List joined rooms\n"
             "  /fingerprint      — Show device keys and fingerprint\n"
+            "  /verify <user>    — Start SAS emoji verification\n"
+            "  /confirm [txn]    — Confirm emoji match\n"
+            "  /cancel [txn]     — Cancel verification\n"
+            "  /trust [user]     — Show device trust state\n"
             "  /quit             — Quit the client\n"
             "  /help             — Show this help\n"
             "\n"
@@ -431,6 +557,32 @@ class MainScreen(Screen):
             self.query_one("#status-bar", StatusBar).set_status(text)
         except Exception:
             pass  # Status bar might not be mounted yet
+
+    def _on_verification_event(self, event_type: str, sas) -> None:
+        """Handle verification events from the client."""
+        if event_type == "emoji_ready" and sas and sas.emoji:
+            emoji_str = "  ".join(f"{e} {name}" for e, name in sas.emoji)
+            self._system(f"Verify emoji:\n  {emoji_str}")
+            self._system(
+                f"Type /confirm {sas.transaction_id} to confirm, "
+                f"or /cancel {sas.transaction_id} to deny"
+            )
+        elif event_type == "accepted" and sas and sas.emoji:
+            emoji_str = "  ".join(f"{e} {name}" for e, name in sas.emoji)
+            self._system(
+                f"Incoming verification from {sas.their_user_id}:"
+            )
+            self._system(f"Verify emoji:\n  {emoji_str}")
+            self._system(
+                f"Type /confirm {sas.transaction_id} or "
+                f"/cancel {sas.transaction_id}"
+            )
+        elif event_type == "done":
+            self._system("Verification complete! Device verified.")
+        elif event_type == "cancelled":
+            self._system("Verification cancelled by other side.")
+        elif event_type == "mac_failed":
+            self._system("Verification failed: MAC mismatch.")
 
 
 def _format_fingerprint(key_b64: str) -> str:

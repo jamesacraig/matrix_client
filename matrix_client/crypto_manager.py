@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 
 from matrix_client.crypto._keys import Ed25519Keypair, _b64decode, _b64encode
+from matrix_client.crypto.cross_signing import CrossSigningKeys, TrustStore
 from matrix_client.crypto._olm_account import Account
 from matrix_client.crypto._olm_session import Session
 from matrix_client.crypto._olm_message import OlmMessage, OlmMessageType
@@ -65,6 +66,10 @@ class CryptoManager:
         self.user_id = user_id
         self.device_id = device_id
         self.account = Account()
+
+        # Cross-signing keys and trust tracking
+        self.cross_signing: CrossSigningKeys | None = None
+        self.trust_store = TrustStore()
 
         # Olm sessions: {curve25519_key: [Session, ...]}
         self._olm_sessions: dict[str, list[Session]] = {}
@@ -430,6 +435,20 @@ class CryptoManager:
     def mark_session_shared(self, room_id: str, device_key: str) -> None:
         """Mark that we've shared the room session with a device."""
         self._session_shared.setdefault(room_id, set()).add(device_key)
+
+    # -- Trust --
+
+    def is_device_verified(self, user_id: str, device_id: str) -> bool:
+        return self.trust_store.is_device_verified(user_id, device_id)
+
+    def is_user_verified(self, user_id: str) -> bool:
+        return self.trust_store.is_user_verified(user_id)
+
+    def setup_cross_signing(self) -> CrossSigningKeys:
+        """Generate cross-signing keys if not already set."""
+        if self.cross_signing is None:
+            self.cross_signing = CrossSigningKeys()
+        return self.cross_signing
 
 
 def _canonical_json(obj: dict) -> str:

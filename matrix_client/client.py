@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from collections.abc import Callable
 
 from matrix_client.events import EventBus
 from matrix_client.models import Event, LoginResponse, Room, RoomSyncData
@@ -48,6 +50,10 @@ class MatrixClient:
         self._pending_decrypt: dict[str, list[Event]] = {}
         # Session IDs we've already requested keys for
         self._requested_keys: set[str] = set()
+        # Active SAS verification: {transaction_id: SASVerification}
+        self._verifications: dict[str, object] = {}
+        # Callback for verification events (set by TUI)
+        self.on_verification_event: Callable | None = None
 
     @property
     def user_id(self) -> str | None:
@@ -339,6 +345,21 @@ class MatrixClient:
             one_time_keys=otk_payload,
         )
         logger.info("Uploaded device keys and %d one-time keys", _OTK_TARGET)
+
+        # Set up cross-signing keys
+        cs = self._crypto.setup_cross_signing()
+        try:
+            cs_payload = cs.get_upload_payload(self._user_id)
+            await self.api.upload_signing_keys(cs_payload)
+            logger.info("Uploaded cross-signing keys")
+            # Sign our own device with the self-signing key
+            device_sig = cs.sign_device_keys(self._user_id, device_keys)
+            await self.api.upload_signatures(device_sig)
+            logger.info("Self-signed device %s", self._device_id)
+        except Exception:
+            # Cross-signing upload may fail if keys already exist or UIA required
+            logger.warning("Cross-signing setup failed (may need UIA)", exc_info=True)
+
         await self._save_crypto_state()
 
     def _try_decrypt(self, event: Event) -> Event:
@@ -491,6 +512,9 @@ class MatrixClient:
                     )
                     await self._save_crypto_state()
                     await self._retry_pending(session_id)
+
+            elif etype.startswith("m.key.verification."):
+                await self._handle_verification_message(etype, content, sender)
 
     async def _retry_pending(self, session_id: str) -> None:
         """Retry decrypting pending events after receiving a session key."""
@@ -719,6 +743,160 @@ class MatrixClient:
                 "Shared Megolm session for %s with %d devices",
                 room_id, sum(len(d) for d in to_device_messages.values()),
             )
+
+    # -- Lifecycle --
+
+    # -- Verification --
+
+    async def start_verification(self, user_id: str, device_id: str) -> object:
+        """Start a SAS verification with a specific device."""
+        from matrix_client.crypto.sas import SASVerification
+
+        txn_id = f"sas_{os.urandom(8).hex()}"
+        sas = SASVerification(
+            transaction_id=txn_id,
+            our_user_id=self._user_id,
+            our_device_id=self._device_id,
+            their_user_id=user_id,
+            their_device_id=device_id,
+            our_ed25519_key=self._crypto.account.ed25519_key,
+            our_curve25519_key=self._crypto.account.curve25519_key,
+            is_initiator=True,
+        )
+        self._verifications[txn_id] = sas
+
+        # Send start message
+        start = sas.build_start()
+        await self.api.send_to_device(
+            "m.key.verification.start",
+            {user_id: {device_id: start}},
+        )
+        logger.info("Started verification %s with %s:%s", txn_id, user_id, device_id)
+        return sas
+
+    async def _handle_verification_message(
+        self, etype: str, content: dict, sender: str
+    ) -> None:
+        """Handle verification-related to-device messages."""
+        from matrix_client.crypto.sas import SASVerification, SASState
+
+        txn_id = content.get("transaction_id", "")
+
+        if etype == "m.key.verification.start":
+            # Incoming verification request
+            their_device = content.get("from_device", "")
+            if content.get("method") != "m.sas.v1":
+                return
+            sas = SASVerification(
+                transaction_id=txn_id,
+                our_user_id=self._user_id,
+                our_device_id=self._device_id,
+                their_user_id=sender,
+                their_device_id=their_device,
+                our_ed25519_key=self._crypto.account.ed25519_key,
+                our_curve25519_key=self._crypto.account.curve25519_key,
+                is_initiator=False,
+            )
+            self._verifications[txn_id] = sas
+
+            # Auto-accept: send accept + key
+            accept = sas.build_accept(content)
+            await self.api.send_to_device(
+                "m.key.verification.accept",
+                {sender: {their_device: accept}},
+            )
+            key_msg = sas.build_key()
+            await self.api.send_to_device(
+                "m.key.verification.key",
+                {sender: {their_device: key_msg}},
+            )
+            logger.info("Accepted verification %s from %s:%s", txn_id, sender, their_device)
+            if self.on_verification_event:
+                self.on_verification_event("accepted", sas)
+
+        elif etype == "m.key.verification.accept":
+            sas = self._verifications.get(txn_id)
+            if not sas:
+                return
+            # Send our key
+            key_msg = sas.build_key()
+            await self.api.send_to_device(
+                "m.key.verification.key",
+                {sas.their_user_id: {sas.their_device_id: key_msg}},
+            )
+
+        elif etype == "m.key.verification.key":
+            sas = self._verifications.get(txn_id)
+            if not sas:
+                return
+            sas.receive_key(content)
+            logger.info("Verification %s: emoji ready", txn_id)
+            if self.on_verification_event:
+                self.on_verification_event("emoji_ready", sas)
+
+        elif etype == "m.key.verification.mac":
+            sas = self._verifications.get(txn_id)
+            if not sas:
+                return
+            if sas.verify_mac(content):
+                # Mark device as verified
+                self._crypto.trust_store.mark_device_verified(
+                    sas.their_user_id, sas.their_device_id
+                )
+                self._crypto.trust_store.mark_user_verified(
+                    sas.their_user_id,
+                    self._crypto.account.ed25519_key,
+                )
+                done = sas.build_done()
+                await self.api.send_to_device(
+                    "m.key.verification.done",
+                    {sas.their_user_id: {sas.their_device_id: done}},
+                )
+                await self._save_crypto_state()
+                logger.info("Verification %s: DONE, device verified", txn_id)
+                if self.on_verification_event:
+                    self.on_verification_event("done", sas)
+            else:
+                logger.warning("Verification %s: MAC mismatch", txn_id)
+                if self.on_verification_event:
+                    self.on_verification_event("mac_failed", sas)
+
+        elif etype == "m.key.verification.cancel":
+            sas = self._verifications.pop(txn_id, None)
+            reason = content.get("reason", "Unknown")
+            logger.info("Verification %s cancelled: %s", txn_id, reason)
+            if self.on_verification_event:
+                self.on_verification_event("cancelled", sas)
+
+        elif etype == "m.key.verification.done":
+            sas = self._verifications.get(txn_id)
+            if sas:
+                logger.info("Verification %s: confirmed by other side", txn_id)
+
+    async def confirm_verification(self, txn_id: str) -> None:
+        """Confirm emoji match for a verification."""
+        sas = self._verifications.get(txn_id)
+        if not sas:
+            return
+        mac = sas.build_mac()
+        await self.api.send_to_device(
+            "m.key.verification.mac",
+            {sas.their_user_id: {sas.their_device_id: mac}},
+        )
+
+    async def cancel_verification(self, txn_id: str) -> None:
+        """Cancel a verification."""
+        from matrix_client.crypto.sas import SASVerification
+        sas = self._verifications.pop(txn_id, None)
+        if not sas:
+            return
+        cancel = SASVerification.build_cancel(
+            txn_id, "m.user", "User cancelled"
+        )
+        await self.api.send_to_device(
+            "m.key.verification.cancel",
+            {sas.their_user_id: {sas.their_device_id: cancel}},
+        )
 
     # -- Lifecycle --
 

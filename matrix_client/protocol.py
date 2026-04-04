@@ -290,6 +290,33 @@ class MatrixAPI:
             json={"messages": messages},
         )
 
+    # -- E2EE: Cross-signing --
+
+    async def upload_signing_keys(
+        self,
+        keys: dict,
+        auth: dict | None = None,
+    ) -> dict:
+        """Upload cross-signing keys (master, self-signing, user-signing).
+
+        May require UIA (User-Interactive Authentication).
+        """
+        body = dict(keys)
+        if auth:
+            body["auth"] = auth
+        return await self._request(
+            "POST", "/keys/device_signing/upload", json=body
+        )
+
+    async def upload_signatures(self, signatures: dict) -> dict:
+        """Upload key signatures (cross-signing a device or user).
+
+        signatures: {user_id: {key_id_or_device_id: {signed_key_object}}}
+        """
+        return await self._request(
+            "POST", "/keys/signatures/upload", json=signatures
+        )
+
     # -- Lifecycle --
 
     async def close(self) -> None:
