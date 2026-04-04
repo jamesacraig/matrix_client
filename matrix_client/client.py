@@ -50,8 +50,11 @@ class MatrixClient:
         self._pending_decrypt: dict[str, list[Event]] = {}
         # Session IDs we've already requested keys for
         self._requested_keys: set[str] = set()
-        # Active SAS verification: {transaction_id: SASVerification}
+        # M1: Track emitted event IDs to prevent duplicate emission
+        self._emitted_event_ids: set[str] = set()
+        # Active SAS verification: {transaction_id: (SASVerification, timestamp)}
         self._verifications: dict[str, object] = {}
+        self._verification_ttl: float = 600  # 10 minutes
         # Callback for verification events (set by TUI)
         self.on_verification_event: Callable | None = None
         # Key backup: cached version, public key, and private key (after /recover)
@@ -565,9 +568,22 @@ class MatrixClient:
                 room_id = content.get("room_id", "")
                 session_key = content.get("session_key", "")
                 session_id = content.get("session_id", "")
+
+                # H3: Only accept forwarded keys from our own user's devices,
+                # and only for sessions we actually requested
+                if sender != self._user_id:
+                    logger.warning(
+                        "Rejecting forwarded key from %s (not our user)", sender
+                    )
+                    continue
+                if session_id not in self._requested_keys:
+                    logger.warning(
+                        "Rejecting unrequested forwarded key %s",
+                        session_id[:20] if session_id else "?",
+                    )
+                    continue
+
                 if room_id and session_key:
-                    # Forwarded keys use the sender_key from the content
-                    # (the original session creator's key)
                     fwd_sender_key = content.get("sender_key", "")
                     self._crypto.add_inbound_group_session(
                         room_id, session_key, fwd_sender_key
@@ -589,9 +605,12 @@ class MatrixClient:
             return
         logger.info("Retrying %d pending events for session %s", len(pending), session_id[:20])
         for event in pending:
+            # M1: Skip if already emitted (e.g. by concurrent recovery)
+            if event.event_id in self._emitted_event_ids:
+                continue
             decrypted = self._try_decrypt(event)
             if decrypted.type != "m.room.encrypted":
-                # Successfully decrypted — emit to UI
+                self._emitted_event_ids.add(event.event_id)
                 self.events.emit(decrypted)
                 # Update store
                 if isinstance(self.store, MemoryStore):
@@ -899,7 +918,18 @@ class MatrixClient:
         self, etype: str, content: dict, sender: str
     ) -> None:
         """Handle verification-related to-device messages."""
+        import time
         from matrix_client.crypto.sas import SASVerification, SASState
+
+        # M7: Expire old verification transactions
+        now = time.monotonic()
+        expired = [
+            tid for tid, sas in self._verifications.items()
+            if hasattr(sas, '_created_at')
+            and now - sas._created_at > self._verification_ttl
+        ]
+        for tid in expired:
+            del self._verifications[tid]
 
         txn_id = content.get("transaction_id", "")
 
@@ -939,6 +969,8 @@ class MatrixClient:
             sas = self._verifications.get(txn_id)
             if not sas:
                 return
+            # H4: Store their commitment for verification when we receive their key
+            sas._commitment = content.get("commitment", "")
             # Send our key
             key_msg = sas.build_key()
             await self.api.send_to_device(
@@ -964,9 +996,12 @@ class MatrixClient:
                 self._crypto.trust_store.mark_device_verified(
                     sas.their_user_id, sas.their_device_id
                 )
+                # H5: Store their ed25519 key from the device cache
+                their_devices = self._crypto.get_devices_for_user(sas.their_user_id)
+                their_dev = their_devices.get(sas.their_device_id)
+                their_ed_key = their_dev.ed25519_key if their_dev else ""
                 self._crypto.trust_store.mark_user_verified(
-                    sas.their_user_id,
-                    self._crypto.account.ed25519_key,
+                    sas.their_user_id, their_ed_key
                 )
                 done = sas.build_done()
                 await self.api.send_to_device(

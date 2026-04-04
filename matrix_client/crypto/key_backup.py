@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac as _hmac_mod
 import json
 import logging
 
@@ -39,7 +40,7 @@ def decode_recovery_key(recovery_key: str) -> bytes:
     raw = _base58_decode(key_str)
 
     if len(raw) < 35:  # 2 prefix + 32 key + 1 parity
-        raise ValueError(f"Recovery key too short: {len(raw)} bytes")
+        raise ValueError("Invalid recovery key")
 
     # Check prefix
     if raw[:2] != _RECOVERY_KEY_PREFIX:
@@ -140,9 +141,12 @@ def decrypt_backup_session(
 
     aes_key, hmac_key, iv = _derive_pk_keys(shared_secret)
 
-    # MAC on empty message (libolm/vodozemac compatibility — known quirk)
+    # MAC on empty message (libolm/vodozemac compatibility — known quirk).
+    # The MAC does NOT authenticate the ciphertext; integrity relies on
+    # AES-CBC padding validation only. This is a protocol-level issue
+    # inherited from libolm.
     expected_mac = hmac_sha256(hmac_key, b"")[:8]
-    if expected_mac != mac:
+    if not _hmac_mod.compare_digest(expected_mac, mac):
         raise ValueError("Backup session MAC verification failed")
 
     plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)

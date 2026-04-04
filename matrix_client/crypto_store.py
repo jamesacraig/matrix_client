@@ -31,13 +31,27 @@ logger = logging.getLogger(__name__)
 
 def get_state_dir(user_id: str) -> Path:
     """Get the state directory for a user."""
-    # Sanitize user_id for filesystem
-    safe_id = user_id.replace(":", "_").replace("@", "")
+    import hashlib
     base = Path(os.environ.get(
         "MATRIX_STATE_DIR",
         os.path.expanduser("~/.local/share/matrix-client"),
     ))
-    return base / safe_id
+
+    # M5: Use hash-based directory to prevent path traversal
+    safe_id = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:32]
+    result = base / safe_id
+
+    # Backward compat: check for old-style directory and migrate
+    legacy_id = user_id.replace(":", "_").replace("@", "")
+    legacy_dir = base / legacy_id
+    if legacy_dir.exists() and not result.exists():
+        legacy_dir.rename(result)
+        logger.info("Migrated state dir %s → %s", legacy_dir, result)
+
+    # Belt-and-braces: verify the resolved path is under base
+    if not str(result.resolve()).startswith(str(base.resolve())):
+        raise ValueError("Invalid state directory path")
+    return result
 
 
 def save_crypto_state(
@@ -74,6 +88,8 @@ def save_crypto_state(
     encrypted = pickle_data(state, passphrase=password)
     state_file = state_dir / "crypto.json"
     state_file.write_text(encrypted)
+    # M4: Restrict permissions to owner only
+    state_file.chmod(0o600)
     logger.info("Saved crypto state to %s", state_file)
 
 

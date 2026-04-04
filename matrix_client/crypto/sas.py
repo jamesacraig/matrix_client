@@ -75,6 +75,7 @@ class SASVerification:
         self.our_curve25519_key = our_curve25519_key
         self.is_initiator = is_initiator
         self.state = SASState.INITIATED
+        self._created_at = __import__("time").monotonic()
 
         # Ephemeral ECDH key for this verification
         self._ecdh_key = Curve25519Keypair.generate()
@@ -145,15 +146,37 @@ class SASVerification:
 
     def build_key(self) -> dict:
         """Build m.key.verification.key content."""
+        if self.state not in (SASState.STARTED, SASState.ACCEPTED):
+            raise RuntimeError(f"Cannot build key in state {self.state}")
         return {
             "transaction_id": self.transaction_id,
             "key": _b64encode(self._ecdh_key.public_key),
         }
 
     def receive_key(self, content: dict) -> None:
-        """Process their m.key.verification.key message."""
+        """Process their m.key.verification.key message.
+
+        H4: If we are the initiator, verify the commitment from the
+        accept message matches SHA-256(their_key || canonical_json(start)).
+        """
+        if self.state not in (SASState.STARTED, SASState.ACCEPTED):
+            raise RuntimeError(f"Cannot receive key in state {self.state}")
         their_key_b64 = content["key"]
         self._their_ecdh_key = _b64decode(their_key_b64)
+
+        # H4: Verify commitment (initiator only)
+        if self.is_initiator and self._commitment and self._start_content:
+            canonical_start = json.dumps(
+                self._start_content, sort_keys=True, separators=(",", ":")
+            )
+            commitment_input = their_key_b64 + canonical_start
+            expected = _b64encode(
+                hashlib.sha256(commitment_input.encode("utf-8")).digest()
+            )
+            if expected != self._commitment:
+                raise ValueError(
+                    "SAS commitment mismatch — possible MITM attack"
+                )
 
         # Perform ECDH
         self._shared_secret = self._ecdh_key.diffie_hellman(self._their_ecdh_key)
@@ -189,6 +212,8 @@ class SASVerification:
 
     def build_mac(self) -> dict:
         """Build m.key.verification.mac content."""
+        if self.state != SASState.KEY_EXCHANGED:
+            raise RuntimeError(f"Cannot build MAC in state {self.state}")
         # MAC info base
         base_info = (
             f"MATRIX_KEY_VERIFICATION_MAC"
