@@ -215,6 +215,55 @@ class TestVodozemacOlmInterop:
         vz_msg2 = vz.AnyOlmMessage.from_parts(1, msg2.ciphertext)
         assert session_b.decrypt(vz_msg2) == b"second"
 
+    def test_many_messages_same_chain(self):
+        """50 messages on the same chain without a DH ratchet step."""
+        alice = OurAccount()
+        bob_vz = vz.Account()
+        bob_vz.generate_one_time_keys(1)
+        bob_otk = list(bob_vz.one_time_keys.values())[0]
+        bob_vz.mark_keys_as_published()
+
+        session_a = alice.create_outbound_session(
+            bob_vz.curve25519_key.to_base64(), bob_otk.to_base64()
+        )
+
+        # First message establishes session
+        msg0 = session_a.encrypt("msg 0")
+        pre_key = vz.PreKeyMessage.from_base64(_b64encode(msg0.ciphertext))
+        alice_curve = vz.Curve25519PublicKey.from_base64(alice.curve25519_key)
+        session_b, pt = bob_vz.create_inbound_session(alice_curve, pre_key)
+        assert pt == b"msg 0"
+
+        # 49 more messages on the same chain
+        for i in range(1, 50):
+            msg = session_a.encrypt(f"msg {i}")
+            vz_msg = vz.AnyOlmMessage.from_parts(1, msg.ciphertext)
+            assert session_b.decrypt(vz_msg) == f"msg {i}".encode()
+
+    def test_unicode_and_empty_messages(self):
+        """Edge case plaintexts across implementations."""
+        alice = OurAccount()
+        bob_vz = vz.Account()
+        bob_vz.generate_one_time_keys(1)
+        bob_otk = list(bob_vz.one_time_keys.values())[0]
+        bob_vz.mark_keys_as_published()
+
+        session_a = alice.create_outbound_session(
+            bob_vz.curve25519_key.to_base64(), bob_otk.to_base64()
+        )
+
+        cases = ["", "hello", "héllo wörld 🌍", "x" * 10000, "\x00\x01\x02"]
+        for i, text in enumerate(cases):
+            msg = session_a.encrypt(text)
+            if i == 0:
+                pre_key = vz.PreKeyMessage.from_base64(_b64encode(msg.ciphertext))
+                alice_curve = vz.Curve25519PublicKey.from_base64(alice.curve25519_key)
+                session_b, pt = bob_vz.create_inbound_session(alice_curve, pre_key)
+            else:
+                vz_msg = vz.AnyOlmMessage.from_parts(1, msg.ciphertext)
+                pt = session_b.decrypt(vz_msg)
+            assert pt == text.encode()
+
     def test_wrong_identity_key_rejected(self):
         """Pre-key message with wrong identity key is rejected."""
         alice = OurAccount()
@@ -329,6 +378,12 @@ class TestVodozemacMegolmInterop:
         with pytest.raises(ValueError, match="before first known"):
             our_in.decrypt(ct0.to_base64())
 
+    def test_megolm_session_id_match(self):
+        """Verify Megolm session IDs match cross-implementation."""
+        our_out = OurOutboundGroup()
+        vz_in = vz.InboundGroupSession(vz.SessionKey(our_out.session_key))
+        assert our_out.session_id == vz_in.session_id
+
     def test_megolm_high_counter(self):
         """Megolm with a high counter value (tests ratchet skip efficiency)."""
         our_out = OurOutboundGroup()
@@ -344,6 +399,29 @@ class TestVodozemacMegolmInterop:
         vz_in = vz.InboundGroupSession(vz.SessionKey(session_key))
         result = vz_in.decrypt(vz.MegolmMessage.from_base64(ct))
         assert result.plaintext == b"message at 300"
+
+    def test_our_export_vodozemac_import(self):
+        """Export from our InboundGroupSession, import in vodozemac."""
+        our_out = OurOutboundGroup()
+        session_key = our_out.session_key
+
+        ct0 = our_out.encrypt("msg 0")
+        ct1 = our_out.encrypt("msg 1")
+
+        our_in = OurInboundGroup(session_key)
+        our_in.decrypt(ct0)
+        our_in.decrypt(ct1)
+        exported = our_in.export_at(1)
+
+        # vodozemac imports our exported key
+        vz_in = vz.InboundGroupSession.import_session(
+            vz.ExportedSessionKey(exported),
+        )
+        assert vz_in.first_known_index == 1
+
+        ct2 = our_out.encrypt("msg 2")
+        result = vz_in.decrypt(vz.MegolmMessage.from_base64(ct2))
+        assert result.plaintext == b"msg 2"
 
 
 # ============================================================
@@ -574,6 +652,12 @@ class TestLibolmMegolmInterop:
         with pytest.raises(ValueError, match="before first known"):
             our_in.decrypt(ct0)
 
+    def test_megolm_session_id_match(self):
+        """Verify Megolm session IDs match cross-implementation."""
+        our_out = OurOutboundGroup()
+        libolm_in = olm.InboundGroupSession(our_out.session_key)
+        assert our_out.session_id == libolm_in.id
+
     def test_megolm_high_counter(self):
         """Megolm with high counter value, libolm decrypts."""
         our_out = OurOutboundGroup()
@@ -587,3 +671,49 @@ class TestLibolmMegolmInterop:
         libolm_in = olm.InboundGroupSession(session_key)
         pt, idx = libolm_in.decrypt(ct)
         assert pt == "message at 300"
+
+    def test_our_export_libolm_import(self):
+        """Export from our InboundGroupSession, import in libolm."""
+        our_out = OurOutboundGroup()
+        session_key = our_out.session_key
+
+        ct0 = our_out.encrypt("msg 0")
+        ct1 = our_out.encrypt("msg 1")
+
+        our_in = OurInboundGroup(session_key)
+        our_in.decrypt(ct0)
+        our_in.decrypt(ct1)
+        exported = our_in.export_at(1)
+
+        libolm_in = olm.InboundGroupSession.import_session(exported)
+        ct2 = our_out.encrypt("msg 2")
+        pt, idx = libolm_in.decrypt(ct2)
+        assert pt == "msg 2"
+
+    def test_megolm_r1_boundary(self):
+        """Test Megolm across R1 ratchet boundary (65536 messages).
+
+        Uses libolm encryption from a pre-advanced counter via export.
+        """
+        # Create a session, export at a high index near 65536 boundary
+        libolm_out = olm.OutboundGroupSession()
+        session_key = libolm_out.session_key
+        our_in = OurInboundGroup(session_key)
+
+        # Encrypt up to just before the R1 boundary
+        for i in range(65535):
+            libolm_out.encrypt(f"{i}")
+
+        # Messages at the boundary
+        ct_before = libolm_out.encrypt("before R1 boundary")
+        ct_at = libolm_out.encrypt("at R1 boundary")
+        ct_after = libolm_out.encrypt("after R1 boundary")
+
+        pt1, idx1 = our_in.decrypt(ct_before)
+        assert pt1 == "before R1 boundary" and idx1 == 65535
+
+        pt2, idx2 = our_in.decrypt(ct_at)
+        assert pt2 == "at R1 boundary" and idx2 == 65536
+
+        pt3, idx3 = our_in.decrypt(ct_after)
+        assert pt3 == "after R1 boundary" and idx3 == 65537
