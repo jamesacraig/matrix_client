@@ -11,6 +11,13 @@ from matrix_client.crypto._cipher import (
 )
 from matrix_client.crypto._keys import Ed25519Keypair, _b64decode, _b64encode
 from matrix_client.crypto._megolm_ratchet import MegolmRatchet
+from matrix_client.crypto._olm_message import _encode_field, _decode_fields
+
+# Megolm session key version byte (matches libolm/vodozemac)
+_SESSION_KEY_VERSION = 2
+
+# Megolm message version byte
+_MESSAGE_VERSION = 3
 
 
 class OutboundGroupSession:
@@ -37,44 +44,49 @@ class OutboundGroupSession:
     def session_key(self) -> str:
         """Export the session key for sharing with participants.
 
-        Format: base64(counter_bytes + ratchet_parts + signing_public_key)
+        Format (matches libolm): base64(version(1) + counter(4) + ratchet(128)
+                                       + ed25519_pub(32) + ed25519_sig(64))
         """
-        counter_bytes = self._ratchet.counter.to_bytes(4, "big")
-        parts_bytes = b"".join(self._ratchet.parts)
-        signing_pub = self._signing_key.public_key
-        return _b64encode(counter_bytes + parts_bytes + signing_pub)
+        payload = bytes([_SESSION_KEY_VERSION])
+        payload += self._ratchet.counter.to_bytes(4, "big")
+        payload += b"".join(self._ratchet.parts)
+        payload += self._signing_key.public_key
+        # Sign the payload (libolm signs the session key)
+        signature = self._signing_key.sign(payload)
+        return _b64encode(payload + signature)
 
     def encrypt(self, plaintext: str | bytes) -> str:
         """Encrypt a message. Returns base64-encoded ciphertext.
 
-        The message format is:
-          base64(counter(4) + ciphertext + mac(8) + signature(64))
+        Message format (protobuf, matches libolm):
+          version(1) + [field 1: counter (varint), field 2: ciphertext (bytes)]
+          + mac(8) + signature(64)
         """
         if isinstance(plaintext, str):
             plaintext = plaintext.encode("utf-8")
 
-        # Per Megolm spec: feed ratchet output (R0||R1||R2||R3) directly
-        # to HKDF — no pre-hashing
+        # Per Megolm spec: feed ratchet output directly to HKDF
         message_key = self._ratchet.message_key
         aes_key, hmac_key, iv = derive_megolm_keys(message_key)
 
         # Encrypt
         ciphertext = aes_cbc_encrypt(aes_key, iv, plaintext)
 
-        # Build message: counter + ciphertext
-        counter_bytes = self._ratchet.counter.to_bytes(4, "big")
-        message_body = counter_bytes + ciphertext
+        # Encode as protobuf (matches libolm/vodozemac wire format)
+        body = bytes([_MESSAGE_VERSION])
+        body += _encode_field(1, 0, self._ratchet.counter)  # counter as varint
+        body += _encode_field(2, 2, ciphertext)  # ciphertext as bytes
 
-        # MAC (8-byte truncated)
-        mac = hmac_sha256(hmac_key, message_body)[:8]
+        # MAC (8-byte truncated) over the body
+        mac = hmac_sha256(hmac_key, body)[:8]
 
-        # Sign the whole thing (body + mac)
-        signature = self._signing_key.sign(message_body + mac)
+        # Sign (body + mac)
+        signature = self._signing_key.sign(body + mac)
 
         # Advance ratchet for next message
         self._ratchet.advance()
 
-        return _b64encode(message_body + mac + signature)
+        return _b64encode(body + mac + signature)
 
 
 class InboundGroupSession:
@@ -83,23 +95,44 @@ class InboundGroupSession:
     Created from a session key shared by the sender.
     """
 
-    # Maximum ratchet advancement to prevent DoS (H2)
-    MAX_ADVANCE = 2**20  # ~1 million messages
+    # Maximum ratchet advancement to prevent DoS
+    MAX_ADVANCE = 2**20
 
     def __init__(self, session_key: str) -> None:
         raw = _b64decode(session_key)
-        if len(raw) < 4 + 128 + 32:
-            raise ValueError("Invalid session key")
 
-        counter = int.from_bytes(raw[:4], "big")
-        parts = [raw[4 + i * 32 : 4 + (i + 1) * 32] for i in range(4)]
-        signing_pub = raw[4 + 128 : 4 + 128 + 32]
+        # Parse version byte
+        if len(raw) < 1:
+            raise ValueError("Invalid session key: empty")
+        version = raw[0]
+
+        if version == _SESSION_KEY_VERSION:
+            # Standard format: version(1) + counter(4) + ratchet(128) + ed25519(32) + sig(64)
+            expected = 1 + 4 + 128 + 32 + 64
+            if len(raw) < expected:
+                raise ValueError(f"Invalid session key: expected {expected} bytes, got {len(raw)}")
+            counter = int.from_bytes(raw[1:5], "big")
+            parts = [raw[5 + i * 32 : 5 + (i + 1) * 32] for i in range(4)]
+            signing_pub = raw[133:165]
+            signature = raw[165:229]
+            # Verify the signature on the session key (if present)
+            # Exported keys may have zero signatures
+            payload = raw[:165]
+            if signature != b"\x00" * 64:
+                if not Ed25519Keypair.verify(signing_pub, signature, payload):
+                    raise ValueError("Invalid session key signature")
+        else:
+            # Legacy format (our old format without version byte): counter(4) + ratchet(128) + ed25519(32)
+            if len(raw) < 4 + 128 + 32:
+                raise ValueError("Invalid session key")
+            counter = int.from_bytes(raw[:4], "big")
+            parts = [raw[4 + i * 32 : 4 + (i + 1) * 32] for i in range(4)]
+            signing_pub = raw[4 + 128 : 4 + 128 + 32]
 
         self._initial_ratchet = MegolmRatchet.from_parts(parts, counter)
         self._ratchet = self._initial_ratchet.copy()
         self._signing_public_key = signing_pub
         self._first_known_index = counter
-        # C4: Track decrypted indices to prevent replay
         self._seen_indices: set[int] = set()
 
     @property
@@ -116,23 +149,33 @@ class InboundGroupSession:
         Returns (plaintext, message_index).
         """
         raw = _b64decode(ciphertext_b64)
-        if len(raw) < 4 + 8 + 64:
+        if len(raw) < 1 + 8 + 64:
             raise ValueError("Message too short")
 
         # Split: body + mac(8) + signature(64)
         signature = raw[-64:]
         mac = raw[-72:-64]
-        message_body = raw[:-72]
+        body = raw[:-72]
 
-        # Verify signature
+        # Verify signature over body + mac
         if not Ed25519Keypair.verify(
-            self._signing_public_key, signature, message_body + mac
+            self._signing_public_key, signature, body + mac
         ):
             raise ValueError("Signature verification failed")
 
-        # Parse counter and ciphertext from body
-        counter = int.from_bytes(message_body[:4], "big")
-        ciphertext = message_body[4:]
+        # Parse protobuf body
+        version = body[0]
+        if version != _MESSAGE_VERSION:
+            raise ValueError(f"Unsupported message version: {version}")
+
+        fields = _decode_fields(body[1:])
+        counter = fields.get(1, 0)
+        ciphertext = fields.get(2, b"")
+
+        if not isinstance(counter, int):
+            raise ValueError("Invalid counter field")
+        if not isinstance(ciphertext, bytes):
+            raise ValueError("Invalid ciphertext field")
 
         if counter < self._first_known_index:
             raise ValueError(
@@ -140,11 +183,11 @@ class InboundGroupSession:
                 f"{self._first_known_index}"
             )
 
-        # C4: Reject replayed messages
+        # Reject replayed messages
         if counter in self._seen_indices:
             raise ValueError(f"Message index {counter} already decrypted (replay)")
 
-        # H2: Bound ratchet advancement to prevent DoS
+        # Bound ratchet advancement to prevent DoS
         advance_needed = counter - self._initial_ratchet.counter
         if advance_needed > self.MAX_ADVANCE:
             raise ValueError(
@@ -156,12 +199,12 @@ class InboundGroupSession:
         ratchet = self._initial_ratchet.copy()
         ratchet.advance_to(counter)
 
-        # Per Megolm spec: feed ratchet output directly to HKDF — no pre-hashing
+        # Derive keys from ratchet output
         message_key = ratchet.message_key
         aes_key, hmac_key, iv = derive_megolm_keys(message_key)
 
-        # Verify MAC (constant-time)
-        if not hmac_sha256_verify(hmac_key, message_body, mac):
+        # Verify MAC (constant-time) over body
+        if not hmac_sha256_verify(hmac_key, body, mac):
             raise ValueError("MAC verification failed")
 
         # Decrypt
@@ -177,6 +220,11 @@ class InboundGroupSession:
             )
         ratchet = self._initial_ratchet.copy()
         ratchet.advance_to(index)
-        counter_bytes = index.to_bytes(4, "big")
-        parts_bytes = b"".join(ratchet.parts)
-        return _b64encode(counter_bytes + parts_bytes + self._signing_public_key)
+        payload = bytes([_SESSION_KEY_VERSION])
+        payload += index.to_bytes(4, "big")
+        payload += b"".join(ratchet.parts)
+        payload += self._signing_public_key
+        # We can't sign exports (we don't have the private key)
+        # Use zero signature — consumers should verify via session_id
+        payload += b"\x00" * 64
+        return _b64encode(payload)
