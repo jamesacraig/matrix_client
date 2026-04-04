@@ -122,7 +122,7 @@ class MegolmRatchet:
             for i in range(4):
                 if i < 3:
                     step_size = 1 << _PART_BITS[i]
-                    if (self.counter & _PART_MASKS[i] == 0
+                    if ((self.counter & _PART_MASKS[i]) == 0
                             and self.counter + step_size <= target):
                         # Rehash R[i]..R[3] from R[i], descending
                         for j in range(3, i - 1, -1):

@@ -123,8 +123,15 @@ def perform_dh_ratchet(
     Called when we receive a message with a new ratchet key from the
     other party. Updates the receiving chain, generates a new DH key,
     and updates the sending chain.
+
+    F6: If our_ratchet_key is None (inbound session before first send),
+    generate a fresh key for the receive DH step.
     """
     # Step 1: Update receiving chain
+    if state.our_ratchet_key is None:
+        # F6: No prior ratchet key (inbound session, never sent).
+        # Generate one now so the DH ratchet can proceed.
+        state.our_ratchet_key = Curve25519Keypair.generate()
     dh_output = state.our_ratchet_key.diffie_hellman(their_ratchet_key)
     state.root_key, new_chain_key = advance_root(state.root_key, dh_output)
     state.receiving_chain = ChainState(
