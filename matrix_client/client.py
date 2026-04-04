@@ -249,16 +249,24 @@ class MatrixClient:
                 content, expected_room_id=event.room_id
             )
             # Return a new Event with the decrypted content.
-            # The decrypted plaintext is flat: {"type", "room_id", "msgtype", "body", ...}
-            # Extract type, strip metadata, keep the rest as content.
-            event_type = decrypted.pop("type", "m.room.message")
-            decrypted.pop("room_id", None)
+            # The plaintext format varies by implementation:
+            #   Element: {"type", "room_id", "content": {"msgtype", "body"}}
+            #   Ours:    {"type", "room_id", "msgtype", "body"}
+            # Handle both by checking for a nested "content" key.
+            event_type = decrypted.get("type", "m.room.message")
+            if "content" in decrypted and isinstance(decrypted["content"], dict):
+                event_content = decrypted["content"]
+            else:
+                event_content = {
+                    k: v for k, v in decrypted.items()
+                    if k not in ("type", "room_id")
+                }
             return Event(
                 event_id=event.event_id,
                 type=event_type,
                 sender=event.sender,
                 room_id=event.room_id,
-                content=decrypted,
+                content=event_content,
                 origin_server_ts=event.origin_server_ts,
                 state_key=event.state_key,
                 unsigned={**event.unsigned, "encrypted": True},

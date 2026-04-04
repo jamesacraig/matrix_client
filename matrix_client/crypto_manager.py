@@ -300,12 +300,11 @@ class CryptoManager:
         Returns the m.room.encrypted event content.
         """
         session = self.get_or_create_outbound_session(room_id)
-        # Per Matrix spec, the Megolm plaintext has type and room_id
-        # alongside the content fields (NOT nested inside "content")
+        # Megolm plaintext: type + room_id + content (matching Element's format)
         plaintext_obj = {
             "type": event_type,
             "room_id": room_id,
-            **content,
+            "content": content,
         }
         plaintext = json.dumps(plaintext_obj)
         ciphertext = session.encrypt(plaintext)

@@ -56,9 +56,8 @@ class TestCryptoManager:
         # Receiver decrypts
         encrypted["room_id"] = room_id
         decrypted = receiver.decrypt_room_event(encrypted, expected_room_id=room_id)
-        # Plaintext is flat: {"type", "room_id", "msgtype", "body", ...}
-        assert decrypted["msgtype"] == "m.text"
-        assert decrypted["body"] == "hello"
+        # Plaintext: {"type", "room_id", "content": {"msgtype", "body"}}
+        assert decrypted["content"] == content
         assert decrypted["room_id"] == room_id
         assert decrypted["type"] == "m.room.message"
 
