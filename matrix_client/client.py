@@ -524,14 +524,9 @@ class MatrixClient:
                             break
 
         # Share the Megolm session key with each device.
-        # The Olm plaintext must be {"type": "m.room_key", "content": {...}}
         room_key_fields = self._crypto.build_session_share_content(
             room_id, session
         )
-        room_key_payload = {
-            "type": "m.room_key",
-            "content": room_key_fields,
-        }
         to_device_messages: dict[str, dict[str, dict]] = {}
 
         for dev in devices_to_share:
@@ -542,6 +537,22 @@ class MatrixClient:
                     dev.user_id, dev.device_id,
                 )
                 continue
+
+            # Per Matrix spec, the Olm plaintext must include sender/recipient
+            # identity fields for Element to accept it
+            room_key_payload = {
+                "type": "m.room_key",
+                "content": room_key_fields,
+                "sender": self._user_id,
+                "sender_device": self._device_id,
+                "recipient": dev.user_id,
+                "recipient_keys": {
+                    "ed25519": dev.ed25519_key,
+                },
+                "keys": {
+                    "ed25519": self._crypto.account.ed25519_key,
+                },
+            }
 
             try:
                 encrypted = self._crypto.encrypt_for_device(dev, room_key_payload)
