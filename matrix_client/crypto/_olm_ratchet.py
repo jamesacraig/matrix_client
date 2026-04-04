@@ -35,6 +35,13 @@ class ChainState:
     chain_key: bytes  # Current chain key (32 bytes)
     index: int = 0  # Message counter
 
+    def copy(self) -> ChainState:
+        return ChainState(
+            ratchet_key=self.ratchet_key,
+            chain_key=self.chain_key,
+            index=self.index,
+        )
+
 
 @dataclass
 class RatchetState:
@@ -49,6 +56,35 @@ class RatchetState:
     skipped_keys: dict[tuple[bytes, int], bytes] = field(default_factory=dict)
     # Max number of skipped keys to store
     max_skip: int = 100
+
+    def snapshot(self) -> _RatchetSnapshot:
+        """Take a snapshot for rollback on MAC failure (N1 fix)."""
+        return _RatchetSnapshot(
+            root_key=self.root_key,
+            sending_chain=self.sending_chain.copy() if self.sending_chain else None,
+            receiving_chain=self.receiving_chain.copy() if self.receiving_chain else None,
+            our_ratchet_key=self.our_ratchet_key,
+            skipped_keys=dict(self.skipped_keys),
+        )
+
+    def restore(self, snap: _RatchetSnapshot) -> None:
+        """Restore from a snapshot."""
+        self.root_key = snap.root_key
+        self.sending_chain = snap.sending_chain
+        self.receiving_chain = snap.receiving_chain
+        self.our_ratchet_key = snap.our_ratchet_key
+        self.skipped_keys = snap.skipped_keys
+
+
+@dataclass
+class _RatchetSnapshot:
+    """Immutable snapshot of ratchet state for rollback."""
+
+    root_key: bytes
+    sending_chain: ChainState | None
+    receiving_chain: ChainState | None
+    our_ratchet_key: Curve25519Keypair | None
+    skipped_keys: dict[tuple[bytes, int], bytes]
 
 
 def advance_chain(chain_key: bytes) -> tuple[bytes, bytes]:

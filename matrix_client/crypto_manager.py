@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 
-from matrix_client.crypto._keys import _b64decode, _b64encode
+from matrix_client.crypto._keys import Ed25519Keypair, _b64decode, _b64encode
 from matrix_client.crypto._olm_account import Account
 from matrix_client.crypto._olm_session import Session
 from matrix_client.crypto._olm_message import OlmMessage, OlmMessageType
@@ -26,6 +27,10 @@ from matrix_client.crypto._megolm_session import (
 
 logger = logging.getLogger(__name__)
 
+# N8: Megolm session rotation policy
+_MEGOLM_MAX_MESSAGES = 100
+_MEGOLM_MAX_AGE_SECS = 7 * 24 * 3600  # 1 week
+
 
 @dataclass
 class DeviceInfo:
@@ -35,6 +40,15 @@ class DeviceInfo:
     device_id: str
     curve25519_key: str
     ed25519_key: str
+
+
+@dataclass
+class _MegolmSessionState:
+    """Tracks an outbound Megolm session with rotation metadata."""
+
+    session: OutboundGroupSession
+    created_at: float = field(default_factory=time.monotonic)
+    initial_index: int = 0
 
 
 class CryptoManager:
@@ -55,12 +69,12 @@ class CryptoManager:
         # Olm sessions: {curve25519_key: [Session, ...]}
         self._olm_sessions: dict[str, list[Session]] = {}
 
-        # Outbound Megolm sessions: {room_id: OutboundGroupSession}
-        self._outbound_group_sessions: dict[str, OutboundGroupSession] = {}
+        # Outbound Megolm sessions: {room_id: _MegolmSessionState}
+        self._outbound_group_sessions: dict[str, _MegolmSessionState] = {}
 
-        # Inbound Megolm sessions: {(room_id, session_id): InboundGroupSession}
+        # Inbound Megolm sessions: {(room_id, session_id): (InboundGroupSession, sender_key)}
         self._inbound_group_sessions: dict[
-            tuple[str, str], InboundGroupSession
+            tuple[str, str], tuple[InboundGroupSession, str]
         ] = {}
 
         # Device info cache: {user_id: {device_id: DeviceInfo}}
@@ -72,10 +86,7 @@ class CryptoManager:
     # -- Device key management --
 
     def get_device_keys_payload(self) -> dict:
-        """Build the device_keys object for /keys/upload.
-
-        Returns the unsigned payload. The caller should sign it.
-        """
+        """Build the device_keys object for /keys/upload."""
         keys = {
             f"curve25519:{self.device_id}": self.account.curve25519_key,
             f"ed25519:{self.device_id}": self.account.ed25519_key,
@@ -123,7 +134,10 @@ class CryptoManager:
     # -- Device tracking --
 
     def update_device_cache(self, query_response: dict) -> None:
-        """Update the local device cache from a /keys/query response."""
+        """Update the local device cache from a /keys/query response.
+
+        N2: Verifies Ed25519 signatures on device keys before trusting them.
+        """
         for user_id, devices in query_response.get("device_keys", {}).items():
             self._device_cache.setdefault(user_id, {})
             for device_id, device_data in devices.items():
@@ -132,13 +146,25 @@ class CryptoManager:
                 keys = device_data.get("keys", {})
                 curve_key = keys.get(f"curve25519:{device_id}", "")
                 ed_key = keys.get(f"ed25519:{device_id}", "")
-                if curve_key and ed_key:
-                    self._device_cache[user_id][device_id] = DeviceInfo(
-                        user_id=user_id,
-                        device_id=device_id,
-                        curve25519_key=curve_key,
-                        ed25519_key=ed_key,
+                if not curve_key or not ed_key:
+                    continue
+
+                # N2: Verify the Ed25519 signature on the device keys
+                if not _verify_device_signature(
+                    user_id, device_id, ed_key, device_data
+                ):
+                    logger.warning(
+                        "Rejecting device %s:%s — invalid signature",
+                        user_id, device_id,
                     )
+                    continue
+
+                self._device_cache[user_id][device_id] = DeviceInfo(
+                    user_id=user_id,
+                    device_id=device_id,
+                    curve25519_key=curve_key,
+                    ed25519_key=ed_key,
+                )
 
     def get_devices_for_user(self, user_id: str) -> dict[str, DeviceInfo]:
         return self._device_cache.get(user_id, {})
@@ -176,7 +202,11 @@ class CryptoManager:
         message_type: int,
         ciphertext: bytes,
     ) -> str:
-        """Decrypt an incoming Olm message."""
+        """Decrypt an incoming Olm message.
+
+        N5: Uses narrow exception handling. N1 fix in Session.decrypt()
+        ensures ratchet state is not corrupted on failure.
+        """
         msg = OlmMessage(
             message_type=OlmMessageType(message_type),
             ciphertext=ciphertext,
@@ -186,7 +216,9 @@ class CryptoManager:
         for session in self._olm_sessions.get(sender_key, []):
             try:
                 return session.decrypt(msg)
-            except Exception:
+            except ValueError:
+                # N5: Only catch ValueError (MAC/decode failures),
+                # not broad Exception. N1 fix ensures ratchet rollback.
                 continue
 
         # If it's a pre-key message, create a new inbound session
@@ -205,13 +237,31 @@ class CryptoManager:
     def get_or_create_outbound_session(
         self, room_id: str
     ) -> OutboundGroupSession:
-        """Get or create a Megolm outbound session for a room."""
-        session = self._outbound_group_sessions.get(room_id)
-        if session is None:
+        """Get or create a Megolm outbound session for a room.
+
+        N8: Rotates session if it exceeds message count or age limits.
+        """
+        state = self._outbound_group_sessions.get(room_id)
+        if state is not None:
+            messages_sent = state.session.message_index - state.initial_index
+            age = time.monotonic() - state.created_at
+            if messages_sent >= _MEGOLM_MAX_MESSAGES or age >= _MEGOLM_MAX_AGE_SECS:
+                logger.info(
+                    "Rotating Megolm session for %s (msgs=%d, age=%.0fs)",
+                    room_id, messages_sent, age,
+                )
+                state = None
+
+        if state is None:
             session = OutboundGroupSession()
-            self._outbound_group_sessions[room_id] = session
+            state = _MegolmSessionState(
+                session=session,
+                initial_index=session.message_index,
+            )
+            self._outbound_group_sessions[room_id] = state
             self._session_shared[room_id] = set()
-        return session
+
+        return state.session
 
     def add_inbound_group_session(
         self,
@@ -219,12 +269,17 @@ class CryptoManager:
         session_key: str,
         sender_key: str,
     ) -> None:
-        """Store an inbound Megolm session received via to-device."""
+        """Store an inbound Megolm session received via to-device.
+
+        N9: Records the authenticated sender_key for later validation.
+        """
         session = InboundGroupSession(session_key)
-        self._inbound_group_sessions[(room_id, session.session_id)] = session
+        self._inbound_group_sessions[(room_id, session.session_id)] = (
+            session, sender_key
+        )
         logger.debug(
-            "Added inbound group session %s for room %s",
-            session.session_id, room_id,
+            "Added inbound group session %s for room %s from %s",
+            session.session_id, room_id, sender_key,
         )
 
     # -- Encrypt / Decrypt --
@@ -248,7 +303,9 @@ class CryptoManager:
             "device_id": self.device_id,
         }
 
-    def decrypt_room_event(self, event_content: dict) -> dict:
+    def decrypt_room_event(
+        self, event_content: dict, expected_room_id: str = ""
+    ) -> dict:
         """Decrypt an m.room.encrypted event.
 
         Returns the decrypted event content dict.
@@ -256,34 +313,48 @@ class CryptoManager:
         algorithm = event_content.get("algorithm", "")
 
         if algorithm == "m.megolm.v1.aes-sha2":
-            return self._decrypt_megolm(event_content)
+            return self._decrypt_megolm(event_content, expected_room_id)
         elif algorithm == "m.olm.v1.curve25519-aes-sha2":
             return self._decrypt_olm(event_content)
         else:
             raise ValueError(f"Unsupported encryption algorithm: {algorithm}")
 
-    def _decrypt_megolm(self, content: dict) -> dict:
+    def _decrypt_megolm(self, content: dict, expected_room_id: str) -> dict:
         session_id = content["session_id"]
         ciphertext = content["ciphertext"]
-        room_id = content.get("room_id", "")
+        sender_key = content.get("sender_key", "")
+        room_id = content.get("room_id", expected_room_id)
 
-        # Find inbound session — try with the room_id from the event
-        session = self._inbound_group_sessions.get((room_id, session_id))
+        # Find inbound session — must match room_id (N3: no cross-room fallback)
+        entry = self._inbound_group_sessions.get((room_id, session_id))
 
-        if session is None:
-            # Try all rooms with this session_id (fallback)
-            for (rid, sid), sess in self._inbound_group_sessions.items():
-                if sid == session_id:
-                    session = sess
-                    break
-
-        if session is None:
+        if entry is None:
             raise ValueError(
-                f"No inbound group session for session_id={session_id}"
+                f"No inbound group session for session_id={session_id} "
+                f"in room={room_id}"
+            )
+
+        session, stored_sender_key = entry
+
+        # N3: Validate sender_key matches the key that shared the session
+        if sender_key and stored_sender_key and sender_key != stored_sender_key:
+            raise ValueError(
+                f"sender_key mismatch: event has {sender_key}, "
+                f"session was shared by {stored_sender_key}"
             )
 
         plaintext, index = session.decrypt(ciphertext)
-        return json.loads(plaintext)
+        decrypted = json.loads(plaintext)
+
+        # N3: Validate room_id in decrypted content matches event room
+        decrypted_room = decrypted.get("room_id", "")
+        if decrypted_room and expected_room_id and decrypted_room != expected_room_id:
+            raise ValueError(
+                f"Decrypted room_id {decrypted_room} doesn't match "
+                f"event room {expected_room_id}"
+            )
+
+        return decrypted
 
     def _decrypt_olm(self, content: dict) -> dict:
         sender_key = content["sender_key"]
@@ -348,5 +419,33 @@ class CryptoManager:
 
 
 def _canonical_json(obj: dict) -> str:
-    """Canonical JSON encoding for signing (sorted keys, no spaces)."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    """Canonical JSON encoding for signing.
+
+    N12: Strips 'signatures' and 'unsigned' fields per Matrix spec.
+    """
+    stripped = {k: v for k, v in obj.items() if k not in ("signatures", "unsigned")}
+    return json.dumps(stripped, sort_keys=True, separators=(",", ":"))
+
+
+def _verify_device_signature(
+    user_id: str, device_id: str, ed25519_key_b64: str, device_data: dict
+) -> bool:
+    """N2: Verify the Ed25519 signature on a device key object.
+
+    Returns True if the signature is valid, False otherwise.
+    """
+    signatures = device_data.get("signatures", {})
+    user_sigs = signatures.get(user_id, {})
+    sig_b64 = user_sigs.get(f"ed25519:{device_id}", "")
+
+    if not sig_b64:
+        return False
+
+    try:
+        ed_key_bytes = _b64decode(ed25519_key_b64)
+        sig_bytes = _b64decode(sig_b64)
+        # Canonical JSON of the object without signatures/unsigned
+        check_json = _canonical_json(device_data)
+        return Ed25519Keypair.verify(ed_key_bytes, sig_bytes, check_json.encode("utf-8"))
+    except Exception:
+        return False

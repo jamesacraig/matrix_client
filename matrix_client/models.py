@@ -107,6 +107,7 @@ class SyncResponse:
     rooms_invite: list[RoomSyncData] = field(default_factory=list)
     rooms_leave: list[RoomSyncData] = field(default_factory=list)
     to_device_events: list[dict] = field(default_factory=list)
+    device_one_time_keys_count: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict) -> SyncResponse:
@@ -152,6 +153,7 @@ class SyncResponse:
         to_device = [
             e for e in data.get("to_device", {}).get("events", [])
         ]
+        otk_counts = data.get("device_one_time_keys_count", {})
 
         return cls(
             next_batch=data["next_batch"],
@@ -159,4 +161,5 @@ class SyncResponse:
             rooms_invite=rooms_invite,
             rooms_leave=rooms_leave,
             to_device_events=to_device,
+            device_one_time_keys_count=otk_counts,
         )

@@ -58,24 +58,38 @@ class TestCryptoManager:
         decrypted = receiver.decrypt_room_event(encrypted)
         assert decrypted == content
 
-    def test_device_cache(self):
+    def test_device_cache_with_valid_signature(self):
+        """N2: Device keys with valid signature are accepted."""
+        # Create a real account to get properly signed device keys
+        alice_cm = CryptoManager("@alice:x", "ALICE_DEV")
+        alice_keys = alice_cm.get_device_keys_payload()
+
+        cm = CryptoManager("@user:x", "DEVID")
+        query_response = {"device_keys": {"@alice:x": {"ALICE_DEV": alice_keys}}}
+        cm.update_device_cache(query_response)
+        devices = cm.get_devices_for_user("@alice:x")
+        assert "ALICE_DEV" in devices
+        assert devices["ALICE_DEV"].curve25519_key == alice_cm.account.curve25519_key
+
+    def test_device_cache_rejects_invalid_signature(self):
+        """N2: Device keys with invalid/missing signature are rejected."""
         cm = CryptoManager("@user:x", "DEVID")
         query_response = {
             "device_keys": {
                 "@alice:x": {
                     "ALICE_DEV": {
                         "keys": {
-                            "curve25519:ALICE_DEV": "curve_key_b64",
-                            "ed25519:ALICE_DEV": "ed_key_b64",
-                        }
+                            "curve25519:ALICE_DEV": "fake_curve_key",
+                            "ed25519:ALICE_DEV": "fake_ed_key",
+                        },
+                        # No signatures
                     }
                 }
             }
         }
         cm.update_device_cache(query_response)
         devices = cm.get_devices_for_user("@alice:x")
-        assert "ALICE_DEV" in devices
-        assert devices["ALICE_DEV"].curve25519_key == "curve_key_b64"
+        assert "ALICE_DEV" not in devices
 
 
 class TestCanonicalJSON:

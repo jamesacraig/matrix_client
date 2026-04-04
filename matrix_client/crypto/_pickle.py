@@ -29,7 +29,7 @@ def _derive_pickle_key(passphrase: str, salt: bytes) -> bytes:
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        iterations=100_000,
+        iterations=600_000,
     )
     return kdf.derive(passphrase.encode("utf-8"))
 

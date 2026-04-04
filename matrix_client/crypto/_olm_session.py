@@ -237,7 +237,12 @@ class Session:
         )
 
     def decrypt(self, message: OlmMessage) -> str:
-        """Decrypt an Olm message. Returns the plaintext as a string."""
+        """Decrypt an Olm message. Returns the plaintext as a string.
+
+        N1 fix: snapshots ratchet state before advancing, restores on
+        MAC verification failure to prevent state corruption from
+        forged messages.
+        """
         if message.message_type == OlmMessageType.PRE_KEY:
             _, _, _, inner = decode_pre_key_message(message.ciphertext)
         else:
@@ -245,20 +250,29 @@ class Session:
 
         ratchet_key, chain_index, ciphertext, mac = decode_olm_message(inner)
 
-        # Get the message key (may trigger DH ratchet)
-        message_key = decrypt_message(
-            self._ratchet, ratchet_key, chain_index
-        )
+        # Snapshot ratchet state before mutation
+        snapshot = self._ratchet.snapshot()
 
-        # Derive encryption keys
-        aes_key, hmac_key, iv = derive_olm_message_keys(message_key)
+        try:
+            # Get the message key (may trigger DH ratchet — mutates state)
+            message_key = decrypt_message(
+                self._ratchet, ratchet_key, chain_index
+            )
 
-        # Verify MAC (constant-time): covers version byte + payload
-        body = inner[:-8]
-        if not hmac_sha256_verify(hmac_key, body, mac):
-            raise ValueError("MAC verification failed")
+            # Derive encryption keys
+            aes_key, hmac_key, iv = derive_olm_message_keys(message_key)
 
-        # Decrypt
-        plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)
+            # Verify MAC (constant-time): covers version byte + payload
+            body = inner[:-8]
+            if not hmac_sha256_verify(hmac_key, body, mac):
+                raise ValueError("MAC verification failed")
+
+            # Decrypt
+            plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)
+        except Exception:
+            # Restore ratchet state on any failure
+            self._ratchet.restore(snapshot)
+            raise
+
         self._has_received = True
         return plaintext.decode("utf-8")

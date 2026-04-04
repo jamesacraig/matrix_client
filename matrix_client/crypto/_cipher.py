@@ -55,7 +55,12 @@ def hmac_sha256(key: bytes, data: bytes) -> bytes:
 
 
 def hmac_sha256_verify(key: bytes, data: bytes, tag: bytes) -> bool:
-    """Verify HMAC-SHA-256 (constant-time). Supports truncated tags."""
+    """Verify HMAC-SHA-256 (constant-time). Supports truncated tags.
+
+    N11: Requires minimum 8-byte tag to prevent trivial forgery.
+    """
+    if len(tag) < 8:
+        return False
     computed = hmac_sha256(key, data)
     return _hmac_mod.compare_digest(computed[: len(tag)], tag)
 
