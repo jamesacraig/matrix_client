@@ -177,7 +177,10 @@ class MatrixClient:
                 await store.apply_state(room_data.room_id, ev)
             self.events.emit(ev)
         for ev in room_data.timeline_events:
+            was_encrypted = ev.type == "m.room.encrypted"
             ev = self._try_decrypt(ev)
+            if was_encrypted and ev.type != "m.room.encrypted":
+                logger.info("Decrypted event %s → %s", ev.event_id, ev.type)
             if isinstance(store, MemoryStore):
                 if ev.is_state:
                     await store.apply_state(room_data.room_id, ev)
@@ -651,6 +654,13 @@ class MatrixClient:
                     "signed_curve25519"
                 )
             claim_response = await self.api.claim_keys(claim_request)
+            claimed_count = sum(
+                len(dk) for dk in claim_response.get("one_time_keys", {}).values()
+            )
+            logger.info(
+                "Claimed OTKs for %d/%d devices",
+                claimed_count, len(devices_needing_olm),
+            )
 
             for user_id, device_keys in claim_response.get("one_time_keys", {}).items():
                 for device_id, key_data in device_keys.items():
@@ -664,6 +674,7 @@ class MatrixClient:
                         continue
 
                     # Extract and verify the one-time key
+                    found_otk = False
                     for key_id, key_obj in key_data.items():
                         if key_id.startswith("signed_curve25519:"):
                             if not isinstance(key_obj, dict):
@@ -707,7 +718,13 @@ class MatrixClient:
                             self._crypto.create_olm_session(
                                 dev.curve25519_key, otk
                             )
+                            found_otk = True
                             break
+                    if not found_otk:
+                        logger.info(
+                            "No valid OTK for %s:%s, keys: %s",
+                            user_id, device_id, list(key_data.keys()),
+                        )
 
         # Share the Megolm session key with each device.
         room_key_fields = self._crypto.build_session_share_content(
