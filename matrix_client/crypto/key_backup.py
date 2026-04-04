@@ -252,6 +252,9 @@ async def recover_from_backup(client, recovery_key_str: str) -> int:
         backup_private_key = backup_private_key_raw
     logger.info("Backup private key decrypted (%d bytes)", len(backup_private_key))
 
+    # Cache the private key on the client for auto-recovery
+    client._backup_private_key_cached = backup_private_key
+
     # 4. Get the current backup version
     backup_version = await client.api.get_backup_version()
     version = backup_version.get("version")

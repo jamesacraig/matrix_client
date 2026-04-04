@@ -54,9 +54,10 @@ class MatrixClient:
         self._verifications: dict[str, object] = {}
         # Callback for verification events (set by TUI)
         self.on_verification_event: Callable | None = None
-        # Key backup: cached version and public key
+        # Key backup: cached version, public key, and private key (after /recover)
         self._backup_version: str | None = None
         self._backup_public_key: bytes | None = None
+        self._backup_private_key_cached: bytes | None = None
 
     @property
     def user_id(self) -> str | None:
@@ -274,6 +275,19 @@ class MatrixClient:
             logger.warning("Failed to restore crypto state", exc_info=True)
             return None
 
+    async def _recover_or_request_key(self, event: Event) -> None:
+        """Try to recover a session from backup, then fall back to key request."""
+        session_id = event.content.get("session_id", "")
+        room_id = event.room_id
+
+        # Try backup first (fast, no round-trip to other devices)
+        if await self._try_recover_session_from_backup(room_id, session_id):
+            await self._retry_pending(session_id)
+            return
+
+        # Fall back to key request
+        await self._request_room_key(event)
+
     async def _request_room_key(self, event: Event) -> None:
         """Send m.room_key_request to our own devices for a missing session."""
         if not self._crypto or not self._user_id:
@@ -320,6 +334,48 @@ class MatrixClient:
                 )
         except Exception:
             logger.warning("Failed to send key request", exc_info=True)
+
+    async def _try_recover_session_from_backup(
+        self, room_id: str, session_id: str
+    ) -> bool:
+        """Try to recover a specific session from the server-side key backup.
+
+        Requires that /recover has been run at least once to cache the
+        backup private key. Returns True if the session was recovered.
+        """
+        if not self._backup_private_key_cached:
+            return False
+        if not await self._ensure_backup_info():
+            return False
+        try:
+            from matrix_client.crypto.key_backup import decrypt_backup_session
+
+            resp = await self.api._request(
+                "GET",
+                f"/room_keys/keys/{room_id}/{session_id}",
+                params={"version": self._backup_version},
+            )
+            session_data = resp.get("session_data", {})
+            if not session_data:
+                return False
+
+            decrypted = decrypt_backup_session(
+                self._backup_private_key_cached, session_data
+            )
+            session_key = decrypted.get("session_key", "")
+            sender_key = decrypted.get("sender_key", "")
+            if session_key:
+                self._crypto.add_inbound_group_session(
+                    room_id, session_key, sender_key
+                )
+                logger.info(
+                    "Auto-recovered session %s from backup", session_id[:20]
+                )
+                await self._save_crypto_state()
+                return True
+        except Exception:
+            logger.debug("Auto-recovery from backup failed", exc_info=True)
+        return False
 
     async def _save_crypto_state(self) -> None:
         """Save crypto state to disk."""
@@ -409,9 +465,9 @@ class MatrixClient:
             if session_id and session_id not in self._requested_keys:
                 self._pending_decrypt.setdefault(session_id, []).append(event)
                 self._requested_keys.add(session_id)
-                # Fire-and-forget key request (don't block sync)
+                # Fire-and-forget: try backup recovery first, then key request
                 asyncio.create_task(
-                    self._request_room_key(event), name="key-request"
+                    self._recover_or_request_key(event), name="key-recover"
                 )
             return event
         except Exception:
