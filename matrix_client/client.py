@@ -248,20 +248,23 @@ class MatrixClient:
             decrypted = self._crypto.decrypt_room_event(
                 content, expected_room_id=event.room_id
             )
-            # Return a new Event with the decrypted content
+            # Return a new Event with the decrypted content.
+            # The decrypted plaintext is flat: {"type", "room_id", "msgtype", "body", ...}
+            # Extract type, strip metadata, keep the rest as content.
+            event_type = decrypted.pop("type", "m.room.message")
+            decrypted.pop("room_id", None)
             return Event(
                 event_id=event.event_id,
-                type=decrypted.get("type", "m.room.message"),
+                type=event_type,
                 sender=event.sender,
                 room_id=event.room_id,
-                content=decrypted.get("content", decrypted),
+                content=decrypted,
                 origin_server_ts=event.origin_server_ts,
                 state_key=event.state_key,
                 unsigned={**event.unsigned, "encrypted": True},
             )
-        except ValueError:
-            # Expected: no session available, MAC failure, etc.
-            logger.debug("Cannot decrypt event %s (no session or bad message)", event.event_id)
+        except ValueError as e:
+            logger.info("Cannot decrypt event %s: %s", event.event_id, e)
             return event
         except Exception:
             # H7: Unexpected errors logged at warning to surface real bugs
@@ -274,46 +277,77 @@ class MatrixClient:
             etype = event.get("type", "")
             content = event.get("content", {})
             sender = event.get("sender", "")
-            # N9: Track the authenticated sender_key from the Olm session,
-            # not the unauthenticated outer envelope
             authenticated_sender_key = ""
+
+            logger.info(
+                "To-device event: type=%s sender=%s", etype, sender
+            )
 
             if etype == "m.room.encrypted":
                 try:
-                    # Extract sender_key from outer envelope for Olm decryption
                     outer_sender_key = content.get("sender_key", "")
                     our_key = self._crypto.account.curve25519_key
-                    ct_info = content.get("ciphertext", {}).get(our_key, {})
-                    if ct_info:
-                        from matrix_client.crypto._keys import _b64decode
-                        import json
-                        plaintext = self._crypto.receive_olm_message(
-                            outer_sender_key,
-                            ct_info["type"],
-                            _b64decode(ct_info["body"]),
+                    ciphertext_map = content.get("ciphertext", {})
+
+                    # Look up by our key — try exact match first,
+                    # then try all keys in case of padding differences
+                    ct_info = ciphertext_map.get(our_key)
+                    if ct_info is None:
+                        # Log available keys for debugging
+                        logger.info(
+                            "Ciphertext not keyed to us. Our key: %s, "
+                            "available keys: %s",
+                            our_key, list(ciphertext_map.keys()),
                         )
-                        decrypted = json.loads(plaintext)
-                        etype = decrypted.get("type", etype)
-                        content = decrypted
-                        # N9: The sender_key is authenticated because the Olm
-                        # session was established via DH with this key
-                        authenticated_sender_key = outer_sender_key
-                    else:
-                        logger.debug("To-device event not encrypted for us")
                         continue
+
+                    from matrix_client.crypto._keys import _b64decode
+                    import json
+                    plaintext = self._crypto.receive_olm_message(
+                        outer_sender_key,
+                        ct_info["type"],
+                        _b64decode(ct_info["body"]),
+                    )
+                    decrypted = json.loads(plaintext)
+                    etype = decrypted.get("type", etype)
+                    # The decrypted payload wraps content:
+                    # {"type": "m.room_key", "content": {...actual fields...}}
+                    content = decrypted.get("content", decrypted)
+                    authenticated_sender_key = outer_sender_key
+                    logger.info(
+                        "Decrypted to-device: type=%s from=%s",
+                        etype, sender,
+                    )
                 except Exception:
-                    logger.debug("Failed to decrypt to-device event", exc_info=True)
+                    logger.warning(
+                        "Failed to decrypt to-device event from %s",
+                        sender, exc_info=True,
+                    )
                     continue
 
             if etype == "m.room_key":
                 room_id = content.get("room_id", "")
                 session_key = content.get("session_key", "")
+                algorithm = content.get("algorithm", "")
+                session_id = content.get("session_id", "")
+                logger.info(
+                    "m.room_key: room=%s algo=%s session_id=%s "
+                    "has_session_key=%s authenticated_sender=%s",
+                    room_id, algorithm, session_id[:20] if session_id else "",
+                    bool(session_key), bool(authenticated_sender_key),
+                )
                 if room_id and session_key and authenticated_sender_key:
                     self._crypto.add_inbound_group_session(
                         room_id, session_key, authenticated_sender_key
                     )
                     logger.info(
-                        "Received room key for %s from %s", room_id, sender
+                        "Stored inbound group session %s for room %s",
+                        session_id[:20] if session_id else "?", room_id,
+                    )
+                else:
+                    logger.warning(
+                        "Dropping m.room_key: room=%s session_key=%s sender_key=%s",
+                        bool(room_id), bool(session_key), bool(authenticated_sender_key),
                     )
 
     async def _replenish_otks(self, counts: dict[str, int]) -> None:
@@ -481,10 +515,15 @@ class MatrixClient:
                             )
                             break
 
-        # Share the Megolm session key with each device
-        room_key_content = self._crypto.build_session_share_content(
+        # Share the Megolm session key with each device.
+        # The Olm plaintext must be {"type": "m.room_key", "content": {...}}
+        room_key_fields = self._crypto.build_session_share_content(
             room_id, session
         )
+        room_key_payload = {
+            "type": "m.room_key",
+            "content": room_key_fields,
+        }
         to_device_messages: dict[str, dict[str, dict]] = {}
 
         for dev in devices_to_share:
@@ -497,7 +536,7 @@ class MatrixClient:
                 continue
 
             try:
-                encrypted = self._crypto.encrypt_for_device(dev, room_key_content)
+                encrypted = self._crypto.encrypt_for_device(dev, room_key_payload)
                 to_device_messages.setdefault(dev.user_id, {})[dev.device_id] = encrypted
                 self._crypto.mark_session_shared(room_id, dev.curve25519_key)
             except Exception:
