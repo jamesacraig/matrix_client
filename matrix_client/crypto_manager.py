@@ -261,6 +261,12 @@ class CryptoManager:
             self._outbound_group_sessions[room_id] = state
             self._session_shared[room_id] = set()
 
+            # Store an inbound copy so we can decrypt our own messages
+            # when they come back in the sync
+            self.add_inbound_group_session(
+                room_id, session.session_key, self.account.curve25519_key
+            )
+
         return state.session
 
     def add_inbound_group_session(
