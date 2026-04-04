@@ -1,0 +1,156 @@
+"""Core data models for the Matrix client."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Event:
+    """A Matrix event."""
+
+    event_id: str
+    type: str
+    sender: str
+    room_id: str
+    content: dict
+    origin_server_ts: int = 0
+    state_key: str | None = None
+    unsigned: dict = field(default_factory=dict)
+
+    @property
+    def is_state(self) -> bool:
+        return self.state_key is not None
+
+    @property
+    def body(self) -> str | None:
+        """Shortcut for message body content."""
+        return self.content.get("body")
+
+    @classmethod
+    def from_dict(cls, data: dict, room_id: str = "") -> Event:
+        return cls(
+            event_id=data.get("event_id", ""),
+            type=data.get("type", ""),
+            sender=data.get("sender", ""),
+            room_id=data.get("room_id", room_id),
+            content=data.get("content", {}),
+            origin_server_ts=data.get("origin_server_ts", 0),
+            state_key=data.get("state_key"),
+            unsigned=data.get("unsigned", {}),
+        )
+
+
+@dataclass
+class Room:
+    """A Matrix room with its state and timeline."""
+
+    room_id: str
+    state: dict[tuple[str, str], Event] = field(default_factory=dict)
+    timeline: list[Event] = field(default_factory=list)
+
+    @property
+    def name(self) -> str | None:
+        ev = self.state.get(("m.room.name", ""))
+        return ev.content.get("name") if ev else None
+
+    @property
+    def topic(self) -> str | None:
+        ev = self.state.get(("m.room.topic", ""))
+        return ev.content.get("topic") if ev else None
+
+    @property
+    def members(self) -> dict[str, str]:
+        """Returns {user_id: membership} for all member events."""
+        result = {}
+        for (etype, state_key), ev in self.state.items():
+            if etype == "m.room.member":
+                result[state_key] = ev.content.get("membership", "leave")
+        return result
+
+
+@dataclass(frozen=True)
+class LoginResponse:
+    """Response from /login."""
+
+    user_id: str
+    access_token: str
+    device_id: str
+    homeserver: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict) -> LoginResponse:
+        return cls(
+            user_id=data["user_id"],
+            access_token=data["access_token"],
+            device_id=data["device_id"],
+            homeserver=data.get("home_server", ""),
+        )
+
+
+@dataclass
+class RoomSyncData:
+    """Parsed sync data for a single room."""
+
+    room_id: str
+    state_events: list[Event] = field(default_factory=list)
+    timeline_events: list[Event] = field(default_factory=list)
+    prev_batch: str = ""
+
+
+@dataclass
+class SyncResponse:
+    """Parsed response from /sync."""
+
+    next_batch: str
+    rooms_join: list[RoomSyncData] = field(default_factory=list)
+    rooms_invite: list[RoomSyncData] = field(default_factory=list)
+    rooms_leave: list[RoomSyncData] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> SyncResponse:
+        rooms_join = []
+        for room_id, room_data in data.get("rooms", {}).get("join", {}).items():
+            state_events = [
+                Event.from_dict(e, room_id)
+                for e in room_data.get("state", {}).get("events", [])
+            ]
+            timeline_events = [
+                Event.from_dict(e, room_id)
+                for e in room_data.get("timeline", {}).get("events", [])
+            ]
+            rooms_join.append(RoomSyncData(
+                room_id=room_id,
+                state_events=state_events,
+                timeline_events=timeline_events,
+                prev_batch=room_data.get("timeline", {}).get("prev_batch", ""),
+            ))
+
+        rooms_invite = []
+        for room_id, room_data in data.get("rooms", {}).get("invite", {}).items():
+            state_events = [
+                Event.from_dict(e, room_id)
+                for e in room_data.get("invite_state", {}).get("events", [])
+            ]
+            rooms_invite.append(RoomSyncData(
+                room_id=room_id,
+                state_events=state_events,
+            ))
+
+        rooms_leave = []
+        for room_id, room_data in data.get("rooms", {}).get("leave", {}).items():
+            timeline_events = [
+                Event.from_dict(e, room_id)
+                for e in room_data.get("timeline", {}).get("events", [])
+            ]
+            rooms_leave.append(RoomSyncData(
+                room_id=room_id,
+                timeline_events=timeline_events,
+            ))
+
+        return cls(
+            next_batch=data["next_batch"],
+            rooms_join=rooms_join,
+            rooms_invite=rooms_invite,
+            rooms_leave=rooms_leave,
+        )

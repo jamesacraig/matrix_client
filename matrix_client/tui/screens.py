@@ -1,0 +1,386 @@
+"""TUI screens: LoginScreen and MainScreen."""
+
+from __future__ import annotations
+
+import logging
+
+from textual import work
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical
+from textual.screen import Screen
+from textual.widgets import Button, Input, Label, Static
+
+from matrix_client.models import Event
+from matrix_client.tui.widgets import STATUS_ROOM_ID
+from matrix_client.tui.messages import (
+    MessageSubmitted,
+    NewMatrixMessage,
+    RoomSelected,
+    RoomStateChanged,
+)
+from matrix_client.tui.widgets import (
+    MessageInput,
+    MessageTimeline,
+    RoomHeader,
+    RoomList,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class LoginScreen(Screen):
+    """Login form: homeserver, username, password."""
+
+    DEFAULT_CSS = """
+    LoginScreen {
+        align: center middle;
+    }
+    #login-form {
+        width: 60;
+        height: auto;
+        padding: 2 4;
+        border: solid $accent;
+        background: $surface;
+    }
+    #login-form > * {
+        margin-bottom: 1;
+    }
+    #login-title {
+        text-align: center;
+        text-style: bold;
+        width: 100%;
+    }
+    #login-error {
+        color: $error;
+        text-align: center;
+        width: 100%;
+        height: auto;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="login-form"):
+            yield Static("Matrix Login", id="login-title")
+            yield Input(
+                placeholder="Homeserver URL",
+                value=self.app.default_homeserver,
+                id="homeserver",
+            )
+            yield Input(placeholder="Username", id="username")
+            yield Input(placeholder="Password", password=True, id="password")
+            yield Button("Login", variant="primary", id="login-btn")
+            yield Label("", id="login-error")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "login-btn":
+            self._do_login()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        # Allow Enter in any field to submit
+        self._do_login()
+
+    @work(exclusive=True)
+    async def _do_login(self) -> None:
+        homeserver = self.query_one("#homeserver", Input).value.strip()
+        username = self.query_one("#username", Input).value.strip()
+        password = self.query_one("#password", Input).value.strip()
+        error_label = self.query_one("#login-error", Label)
+
+        if not homeserver or not username or not password:
+            error_label.update("All fields are required")
+            return
+
+        error_label.update("Logging in...")
+        try:
+            self.app.matrix_homeserver = homeserver
+            await self.app.do_login(username, password)
+            self.app.push_screen(MainScreen())
+        except Exception as e:
+            logger.exception("Login failed")
+            error_label.update(f"Login failed: {e}")
+
+
+class MainScreen(Screen):
+    """Main chat view: room list + timeline + input."""
+
+    DEFAULT_CSS = """
+    MainScreen {
+        layout: horizontal;
+    }
+    #chat-panel {
+        width: 1fr;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._current_room_id: str = STATUS_ROOM_ID
+
+    def compose(self) -> ComposeResult:
+        yield RoomList(id="room-list")
+        with Vertical(id="chat-panel"):
+            yield RoomHeader(id="room-header")
+            yield MessageTimeline(id="timeline")
+            yield MessageInput(id="msg-input")
+
+    async def on_mount(self) -> None:
+        # Populate room list from initial sync state
+        await self._refresh_room_list()
+        # Show status view by default
+        header = self.query_one("#room-header", RoomHeader)
+        header.update("[bold]Status[/bold]")
+        await self._show_status_view(self.query_one("#timeline", MessageTimeline))
+        # Start sync loop
+        await self.app.matrix.start_sync()
+        # Start event listener
+        self._listen_events()
+
+    @work(exclusive=True, group="event-listener")
+    async def _listen_events(self) -> None:
+        async with self.app.matrix.events.subscribe(None) as events:
+            async for event in events:
+                if event.type == "m.room.message":
+                    self.post_message(NewMatrixMessage(event))
+                elif event.is_state:
+                    self.post_message(RoomStateChanged(event))
+
+    async def _refresh_room_list(self) -> None:
+        rooms = await self.app.matrix.get_all_rooms()
+        room_list = self.query_one("#room-list", RoomList)
+        await room_list.set_rooms(rooms)
+
+    # -- Event handlers --
+
+    async def on_room_selected(self, message: RoomSelected) -> None:
+        self._current_room_id = message.room_id
+        header = self.query_one("#room-header", RoomHeader)
+        timeline = self.query_one("#timeline", MessageTimeline)
+
+        if message.room_id == STATUS_ROOM_ID:
+            header.update("[bold]Status[/bold]")
+            await self._show_status_view(timeline)
+        else:
+            room = await self.app.matrix.get_room(message.room_id)
+            header.set_room(room)
+            if room:
+                timeline.load_timeline(room.timeline)
+            else:
+                timeline.clear_messages()
+        # Focus the input
+        self.query_one("#msg-input", MessageInput).focus()
+
+    async def _show_status_view(self, timeline: MessageTimeline) -> None:
+        """Populate the timeline with status info."""
+        timeline.clear_messages()
+        client = self.app.matrix
+        rooms = await client.get_all_rooms()
+        lines = [
+            f"Logged in as {client.user_id}",
+            f"Homeserver: {self.app.matrix_homeserver}",
+            f"Rooms joined: {len(rooms)}",
+            "",
+            "Type /help for available commands.",
+            "Type /join <room> to join a room.",
+            "Select a room from the sidebar to start chatting.",
+        ]
+        for line in lines:
+            timeline.append_system(line)
+
+    async def on_new_matrix_message(self, message: NewMatrixMessage) -> None:
+        event = message.event
+        if event.room_id == self._current_room_id:
+            timeline = self.query_one("#timeline", MessageTimeline)
+            timeline.append_message(event)
+
+    async def on_room_state_changed(self, message: RoomStateChanged) -> None:
+        await self._refresh_room_list()
+        # Update header if the current room's state changed
+        if message.event.room_id == self._current_room_id:
+            room = await self.app.matrix.get_room(self._current_room_id)
+            self.query_one("#room-header", RoomHeader).set_room(room)
+
+    async def on_message_submitted(self, message: MessageSubmitted) -> None:
+        body = message.body
+
+        # Slash commands
+        if body.startswith("/"):
+            await self._handle_command(body)
+            return
+
+        if self._current_room_id == STATUS_ROOM_ID:
+            self._system("Select a room to send messages, or use /help for commands.")
+            return
+        try:
+            await self.app.matrix.send_message(self._current_room_id, body)
+        except Exception as e:
+            logger.exception("Failed to send message")
+            self._system(f"Failed to send: {e}")
+
+    # -- Slash commands --
+
+    async def _handle_command(self, text: str) -> None:
+        parts = text[1:].split(None, 1)
+        cmd = parts[0].lower() if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        handler = self._commands().get(cmd)
+        if handler:
+            await handler(arg)
+        else:
+            self._system(f"Unknown command: /{cmd}  — Type /help for available commands.")
+
+    def _commands(self) -> dict[str, ...]:
+        return {
+            "quit": self._cmd_quit,
+            "q": self._cmd_quit,
+            "join": self._cmd_join,
+            "j": self._cmd_join,
+            "leave": self._cmd_leave,
+            "part": self._cmd_leave,
+            "invite": self._cmd_invite,
+            "topic": self._cmd_topic,
+            "me": self._cmd_me,
+            "rooms": self._cmd_rooms,
+            "nick": self._cmd_nick,
+            "msg": self._cmd_msg,
+            "help": self._cmd_help,
+        }
+
+    async def _cmd_quit(self, arg: str) -> None:
+        await self.app.action_quit()
+
+    async def _cmd_join(self, arg: str) -> None:
+        if not arg:
+            self._system("Usage: /join <room_id_or_alias>")
+            return
+        try:
+            room_id = await self.app.matrix.join_room(arg)
+            self._system(f"Joined {room_id}")
+            await self._refresh_room_list()
+        except Exception as e:
+            self._system(f"Failed to join: {e}")
+
+    async def _cmd_leave(self, arg: str) -> None:
+        room_id = arg or self._current_room_id
+        if not room_id:
+            self._system("Usage: /leave [room_id]  (defaults to current room)")
+            return
+        try:
+            await self.app.matrix.leave_room(room_id)
+            self._system(f"Left {room_id}")
+            if room_id == self._current_room_id:
+                self._current_room_id = STATUS_ROOM_ID
+                header = self.query_one("#room-header", RoomHeader)
+                header.update("[bold]Status[/bold]")
+                timeline = self.query_one("#timeline", MessageTimeline)
+                await self._show_status_view(timeline)
+            await self._refresh_room_list()
+        except Exception as e:
+            self._system(f"Failed to leave: {e}")
+
+    async def _cmd_invite(self, arg: str) -> None:
+        if not arg:
+            self._system("Usage: /invite <user_id>")
+            return
+        if not self._current_room_id:
+            self._system("Select a room first.")
+            return
+        try:
+            await self.app.matrix.invite(self._current_room_id, arg)
+            self._system(f"Invited {arg}")
+        except Exception as e:
+            self._system(f"Failed to invite: {e}")
+
+    async def _cmd_topic(self, arg: str) -> None:
+        if not self._current_room_id:
+            self._system("Select a room first.")
+            return
+        if not arg:
+            # Show current topic
+            room = await self.app.matrix.get_room(self._current_room_id)
+            topic = room.topic if room else None
+            self._system(f"Topic: {topic or '(none)'}")
+        else:
+            try:
+                await self.app.matrix.api.set_state_event(
+                    self._current_room_id, "m.room.topic",
+                    {"topic": arg},
+                )
+                self._system(f"Topic set to: {arg}")
+            except Exception as e:
+                self._system(f"Failed to set topic: {e}")
+
+    async def _cmd_me(self, arg: str) -> None:
+        if not self._current_room_id:
+            self._system("Select a room first.")
+            return
+        if not arg:
+            self._system("Usage: /me <action>")
+            return
+        try:
+            await self.app.matrix.send_message(
+                self._current_room_id, arg, msgtype="m.emote",
+            )
+        except Exception as e:
+            self._system(f"Failed to send: {e}")
+
+    async def _cmd_rooms(self, arg: str) -> None:
+        rooms = await self.app.matrix.get_all_rooms()
+        if not rooms:
+            self._system("Not in any rooms.")
+            return
+        lines = ["Joined rooms:"]
+        for room_id, room in rooms.items():
+            name = room.name or room_id
+            marker = " ← (current)" if room_id == self._current_room_id else ""
+            lines.append(f"  {name}  [{room_id}]{marker}")
+        self._system("\n".join(lines))
+
+    async def _cmd_nick(self, arg: str) -> None:
+        if not arg:
+            self._system("Usage: /nick <display_name>")
+            return
+        try:
+            await self.app.matrix.api._request(
+                "PUT",
+                f"/profile/{self.app.matrix.user_id}/displayname",
+                json={"displayname": arg},
+            )
+            self._system(f"Display name set to: {arg}")
+        except Exception as e:
+            self._system(f"Failed to set display name: {e}")
+
+    async def _cmd_msg(self, arg: str) -> None:
+        parts = arg.split(None, 1)
+        if len(parts) < 2:
+            self._system("Usage: /msg <room_id> <message>")
+            return
+        room_id, body = parts
+        try:
+            await self.app.matrix.send_message(room_id, body)
+            self._system(f"Message sent to {room_id}")
+        except Exception as e:
+            self._system(f"Failed to send: {e}")
+
+    async def _cmd_help(self, arg: str) -> None:
+        self._system(
+            "Available commands:\n"
+            "  /join <room>      — Join a room by ID or alias\n"
+            "  /leave [room]     — Leave current room (or specified room)\n"
+            "  /part [room]      — Alias for /leave\n"
+            "  /invite <user>    — Invite a user to the current room\n"
+            "  /topic [text]     — Show or set the room topic\n"
+            "  /me <action>      — Send an emote\n"
+            "  /msg <room> <msg> — Send a message to a specific room\n"
+            "  /nick <name>      — Set your display name\n"
+            "  /rooms            — List joined rooms\n"
+            "  /quit             — Quit the client\n"
+            "  /help             — Show this help\n"
+            "\n"
+            "  Ctrl+Q also quits."
+        )
+
+    def _system(self, text: str) -> None:
+        """Show a local system message in the timeline."""
+        timeline = self.query_one("#timeline", MessageTimeline)
+        timeline.append_system(text)

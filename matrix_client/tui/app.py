@@ -1,0 +1,69 @@
+"""Matrix TUI application."""
+
+from __future__ import annotations
+
+import logging
+import os
+
+from textual.app import App
+
+from matrix_client.client import MatrixClient
+from matrix_client.tui.screens import LoginScreen, MainScreen
+
+logger = logging.getLogger(__name__)
+
+
+class MatrixTUI(App):
+    """Terminal UI for the Matrix client."""
+
+    TITLE = "Matrix"
+    CSS = """
+    Screen {
+        background: $background;
+    }
+    """
+
+    BINDINGS = [
+        ("ctrl+q", "quit", "Quit"),
+    ]
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.matrix: MatrixClient | None = None
+        self.matrix_homeserver: str = ""
+        self.default_homeserver = os.environ.get(
+            "MATRIX_HOMESERVER", "https://matrix.darkdevices.com"
+        )
+
+    async def on_mount(self) -> None:
+        # Check for env var auto-login
+        user = os.environ.get("MATRIX_USER")
+        password = os.environ.get("MATRIX_PASSWORD")
+        homeserver = self.default_homeserver
+
+        if user and password:
+            try:
+                self.matrix_homeserver = homeserver
+                await self.do_login(user, password)
+                self.push_screen(MainScreen())
+                return
+            except Exception:
+                logger.exception("Auto-login from env vars failed")
+
+        self.push_screen(LoginScreen())
+
+    async def do_login(self, username: str, password: str) -> None:
+        """Create the MatrixClient, log in, and run an initial sync."""
+        self.matrix = MatrixClient(self.matrix_homeserver)
+        await self.matrix.login(username, password)
+        # Initial sync to populate room list (short timeout, no long-poll)
+        resp = await self.matrix.api.sync(timeout_ms=0)
+        await self.matrix.store.set_sync_token(resp.next_batch)
+        # Process initial sync data into the store
+        await self.matrix._process_sync(resp)
+        logger.info("Logged in as %s, %d rooms", self.matrix.user_id, len(resp.rooms_join))
+
+    async def action_quit(self) -> None:
+        if self.matrix:
+            await self.matrix.close()
+        self.exit()

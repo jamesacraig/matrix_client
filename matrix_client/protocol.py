@@ -1,0 +1,218 @@
+"""Thin async HTTP layer for the Matrix Client-Server API."""
+
+from __future__ import annotations
+
+import urllib.parse
+import uuid
+
+import httpx
+
+from matrix_client.models import Event, LoginResponse, SyncResponse
+
+
+class MatrixAPIError(Exception):
+    """Raised when the Matrix homeserver returns an error."""
+
+    def __init__(self, status_code: int, errcode: str, error: str) -> None:
+        self.status_code = status_code
+        self.errcode = errcode
+        self.error = error
+        super().__init__(f"{errcode}: {error} (HTTP {status_code})")
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> MatrixAPIError:
+        try:
+            data = response.json()
+        except Exception:
+            data = {}
+        return cls(
+            status_code=response.status_code,
+            errcode=data.get("errcode", "M_UNKNOWN"),
+            error=data.get("error", response.text),
+        )
+
+
+API_PREFIX = "/_matrix/client/v3"
+
+
+class MatrixAPI:
+    """Stateless, async HTTP interface to a Matrix homeserver.
+
+    Does not manage tokens or retry logic — just maps HTTP calls to models.
+    """
+
+    def __init__(
+        self,
+        homeserver: str,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.homeserver = homeserver.rstrip("/")
+        self._client = http_client or httpx.AsyncClient()
+        self._access_token: str | None = None
+
+    def _url(self, path: str) -> str:
+        return f"{self.homeserver}{API_PREFIX}{path}"
+
+    def _headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self._access_token:
+            headers["Authorization"] = f"Bearer {self._access_token}"
+        return headers
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+        params: dict | None = None,
+        timeout: float = 60.0,
+    ) -> dict:
+        response = await self._client.request(
+            method,
+            self._url(path),
+            headers=self._headers(),
+            json=json,
+            params=params,
+            timeout=timeout,
+        )
+        if response.status_code >= 400:
+            raise MatrixAPIError.from_response(response)
+        return response.json()
+
+    # -- Authentication --
+
+    async def login(self, user: str, password: str) -> LoginResponse:
+        data = await self._request("POST", "/login", json={
+            "type": "m.login.password",
+            "identifier": {"type": "m.id.user", "user": user},
+            "password": password,
+        })
+        resp = LoginResponse.from_dict(data)
+        self._access_token = resp.access_token
+        return resp
+
+    def set_access_token(self, token: str) -> None:
+        self._access_token = token
+
+    async def logout(self) -> None:
+        await self._request("POST", "/logout")
+        self._access_token = None
+
+    # -- Sync --
+
+    async def sync(
+        self,
+        since: str | None = None,
+        timeout_ms: int = 30_000,
+        filter: dict | None = None,
+    ) -> SyncResponse:
+        params: dict[str, str] = {"timeout": str(timeout_ms)}
+        if since:
+            params["since"] = since
+        if filter:
+            import json as _json
+            params["filter"] = _json.dumps(filter)
+        # Long-poll: server holds up to timeout_ms, plus network buffer
+        data = await self._request(
+            "GET", "/sync",
+            params=params,
+            timeout=timeout_ms / 1000 + 30,
+        )
+        return SyncResponse.from_dict(data)
+
+    # -- Messaging --
+
+    async def send_message(
+        self,
+        room_id: str,
+        body: str,
+        msgtype: str = "m.text",
+        txn_id: str | None = None,
+    ) -> str:
+        txn_id = txn_id or uuid.uuid4().hex
+        data = await self._request(
+            "PUT",
+            f"/rooms/{room_id}/send/m.room.message/{txn_id}",
+            json={"msgtype": msgtype, "body": body},
+        )
+        return data["event_id"]
+
+    async def send_event(
+        self,
+        room_id: str,
+        event_type: str,
+        content: dict,
+        txn_id: str | None = None,
+    ) -> str:
+        txn_id = txn_id or uuid.uuid4().hex
+        data = await self._request(
+            "PUT",
+            f"/rooms/{room_id}/send/{event_type}/{txn_id}",
+            json=content,
+        )
+        return data["event_id"]
+
+    # -- Room operations --
+
+    async def join_room(self, room_id_or_alias: str) -> str:
+        encoded = urllib.parse.quote(room_id_or_alias, safe="")
+        data = await self._request("POST", f"/join/{encoded}")
+        return data["room_id"]
+
+    async def leave_room(self, room_id: str) -> None:
+        await self._request("POST", f"/rooms/{room_id}/leave")
+
+    async def create_room(
+        self,
+        *,
+        name: str | None = None,
+        topic: str | None = None,
+        invite: list[str] | None = None,
+        is_direct: bool = False,
+        visibility: str = "private",
+    ) -> str:
+        body: dict = {"visibility": visibility}
+        if name:
+            body["name"] = name
+        if topic:
+            body["topic"] = topic
+        if invite:
+            body["invite"] = invite
+        if is_direct:
+            body["is_direct"] = True
+        data = await self._request("POST", "/createRoom", json=body)
+        return data["room_id"]
+
+    async def invite(self, room_id: str, user_id: str) -> None:
+        await self._request(
+            "POST", f"/rooms/{room_id}/invite",
+            json={"user_id": user_id},
+        )
+
+    # -- Room state --
+
+    async def get_room_state(self, room_id: str) -> list[Event]:
+        data = await self._request("GET", f"/rooms/{room_id}/state")
+        return [Event.from_dict(e, room_id) for e in data]
+
+    async def get_state_event(
+        self, room_id: str, event_type: str, state_key: str = ""
+    ) -> dict:
+        return await self._request(
+            "GET", f"/rooms/{room_id}/state/{event_type}/{state_key}"
+        )
+
+    async def set_state_event(
+        self, room_id: str, event_type: str, content: dict, state_key: str = ""
+    ) -> str:
+        data = await self._request(
+            "PUT", f"/rooms/{room_id}/state/{event_type}/{state_key}",
+            json=content,
+        )
+        return data["event_id"]
+
+    # -- Lifecycle --
+
+    async def close(self) -> None:
+        await self._client.aclose()
