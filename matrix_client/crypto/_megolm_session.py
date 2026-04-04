@@ -102,32 +102,25 @@ class InboundGroupSession:
         raw = _b64decode(session_key)
 
         # Parse version byte
-        if len(raw) < 1:
-            raise ValueError("Invalid session key: empty")
-        version = raw[0]
+        # Format: version(1) + counter(4) + ratchet(128) + ed25519(32) + sig(64) = 229 bytes
+        expected = 1 + 4 + 128 + 32 + 64
+        if len(raw) < expected:
+            raise ValueError(f"Invalid session key: expected {expected} bytes, got {len(raw)}")
 
-        if version == _SESSION_KEY_VERSION:
-            # Standard format: version(1) + counter(4) + ratchet(128) + ed25519(32) + sig(64)
-            expected = 1 + 4 + 128 + 32 + 64
-            if len(raw) < expected:
-                raise ValueError(f"Invalid session key: expected {expected} bytes, got {len(raw)}")
-            counter = int.from_bytes(raw[1:5], "big")
-            parts = [raw[5 + i * 32 : 5 + (i + 1) * 32] for i in range(4)]
-            signing_pub = raw[133:165]
-            signature = raw[165:229]
-            # Verify the signature on the session key (if present)
-            # Exported keys may have zero signatures
-            payload = raw[:165]
-            if signature != b"\x00" * 64:
-                if not Ed25519Keypair.verify(signing_pub, signature, payload):
-                    raise ValueError("Invalid session key signature")
-        else:
-            # Legacy format (our old format without version byte): counter(4) + ratchet(128) + ed25519(32)
-            if len(raw) < 4 + 128 + 32:
-                raise ValueError("Invalid session key")
-            counter = int.from_bytes(raw[:4], "big")
-            parts = [raw[4 + i * 32 : 4 + (i + 1) * 32] for i in range(4)]
-            signing_pub = raw[4 + 128 : 4 + 128 + 32]
+        version = raw[0]
+        if version != _SESSION_KEY_VERSION:
+            raise ValueError(f"Unsupported session key version: {version}")
+
+        counter = int.from_bytes(raw[1:5], "big")
+        parts = [raw[5 + i * 32 : 5 + (i + 1) * 32] for i in range(4)]
+        signing_pub = raw[133:165]
+        signature = raw[165:229]
+
+        # Verify signature (exported keys use zero signature)
+        payload = raw[:165]
+        if signature != b"\x00" * 64:
+            if not Ed25519Keypair.verify(signing_pub, signature, payload):
+                raise ValueError("Invalid session key signature")
 
         self._initial_ratchet = MegolmRatchet.from_parts(parts, counter)
         self._ratchet = self._initial_ratchet.copy()

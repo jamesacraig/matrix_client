@@ -7,7 +7,7 @@ import os
 
 from cryptography.hazmat.primitives import hashes, hmac, padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
 def hkdf_derive(
@@ -31,20 +31,6 @@ def hkdf_derive(
         info=info,
     )
     return hkdf.derive(input_key)
-
-
-def hkdf_expand(
-    prk: bytes,
-    info: bytes,
-    length: int = 32,
-) -> bytes:
-    """HKDF-Expand only (when extract is done separately)."""
-    hkdf = HKDFExpand(
-        algorithm=hashes.SHA256(),
-        length=length,
-        info=info,
-    )
-    return hkdf.derive(prk)
 
 
 def hmac_sha256(key: bytes, data: bytes) -> bytes:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -70,11 +69,6 @@ class Curve25519Keypair:
         their_key = X25519PublicKey.from_public_bytes(their_public_key)
         return self._private.exchange(their_key)
 
-    def key_id(self) -> str:
-        """Short ID derived from public key (used for one-time key IDs)."""
-        # Use first 6 bytes of SHA-256 of the public key, base64-encoded
-        digest = hashlib.sha256(self.public_key).digest()[:6]
-        return _b64encode(digest)
 
 
 class Ed25519Keypair:

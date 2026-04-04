@@ -42,11 +42,6 @@ class TestCurve25519Keypair:
         decoded = _b64decode(kp.public_key_base64)
         assert decoded == kp.public_key
 
-    def test_key_id(self):
-        kp = Curve25519Keypair.generate()
-        kid = kp.key_id()
-        assert isinstance(kid, str)
-        assert len(kid) > 0
 
 
 class TestEd25519Keypair:

@@ -35,18 +35,6 @@ class OlmMessage:
     message_type: OlmMessageType
     ciphertext: bytes
 
-    def to_bytes(self) -> bytes:
-        return self.ciphertext
-
-    @classmethod
-    def from_bytes(cls, data: bytes) -> OlmMessage:
-        if not data:
-            raise ValueError("Empty message")
-        # Pre-key messages start with the version byte of the inner message
-        # but are wrapped differently; we distinguish by the type field
-        # passed separately in the Matrix protocol
-        return cls(message_type=OlmMessageType.MESSAGE, ciphertext=data)
-
 
 # -- Protobuf-like varint encoding (Olm spec format) --
 
