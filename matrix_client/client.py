@@ -43,6 +43,7 @@ class MatrixClient:
         self._device_id: str | None = None
         self._enable_e2ee = enable_e2ee
         self._crypto = None  # CryptoManager, created after login if enabled
+        self._crypto_password: str | None = None  # For state persistence
 
     @property
     def user_id(self) -> str | None:
@@ -64,6 +65,22 @@ class MatrixClient:
         return self._crypto
 
     async def login(self, user: str, password: str) -> LoginResponse:
+        self._crypto_password = password
+
+        # Try to restore crypto state (reuse device identity)
+        if self._enable_e2ee:
+            restored = self._try_restore_crypto(user, password)
+            if restored:
+                # Login with the saved device_id to keep the same device
+                resp = await self.api.login(user, password)
+                self._user_id = resp.user_id
+                self._device_id = restored["device_id"]
+                self._crypto = restored["crypto"]
+                logger.info(
+                    "Restored crypto state, device %s", self._device_id
+                )
+                return resp
+
         resp = await self.api.login(user, password)
         self._user_id = resp.user_id
         self._device_id = resp.device_id
@@ -219,6 +236,41 @@ class MatrixClient:
 
     # -- E2EE internals --
 
+    def _try_restore_crypto(self, user: str, password: str) -> dict | None:
+        """Try to restore crypto state from disk."""
+        try:
+            from matrix_client.crypto_store import load_crypto_state, restore_crypto_manager
+            # Construct a user_id to look up state (before login, we don't have it)
+            # Try common forms: @user:homeserver
+            import urllib.parse
+            host = urllib.parse.urlparse(self.homeserver).hostname or ""
+            user_id = f"@{user}:{host}" if not user.startswith("@") else user
+            state = load_crypto_state(user_id, password)
+            if state is None:
+                return None
+            cm = restore_crypto_manager(state)
+            return {
+                "crypto": cm,
+                "device_id": state["device_id"],
+                "sync_token": state.get("sync_token"),
+            }
+        except Exception:
+            logger.warning("Failed to restore crypto state", exc_info=True)
+            return None
+
+    async def _save_crypto_state(self) -> None:
+        """Save crypto state to disk."""
+        if not self._crypto or not self._crypto_password:
+            return
+        try:
+            from matrix_client.crypto_store import save_crypto_state
+            sync_token = await self.store.get_sync_token()
+            save_crypto_state(
+                self._crypto, self._device_id, sync_token, self._crypto_password
+            )
+        except Exception:
+            logger.warning("Failed to save crypto state", exc_info=True)
+
     async def _setup_crypto(self) -> None:
         """Initialize E2EE after login: create account, upload keys."""
         from matrix_client.crypto_manager import CryptoManager
@@ -236,6 +288,7 @@ class MatrixClient:
             one_time_keys=otk_payload,
         )
         logger.info("Uploaded device keys and %d one-time keys", _OTK_TARGET)
+        await self._save_crypto_state()
 
     def _try_decrypt(self, event: Event) -> Event:
         """Try to decrypt an m.room.encrypted event. Returns original on failure."""
@@ -352,6 +405,7 @@ class MatrixClient:
                         "Stored inbound group session %s for room %s",
                         session_id[:20] if session_id else "?", room_id,
                     )
+                    await self._save_crypto_state()
                 else:
                     logger.warning(
                         "Dropping m.room_key: room=%s session_key=%s sender_key=%s",
@@ -574,6 +628,7 @@ class MatrixClient:
     # -- Lifecycle --
 
     async def close(self) -> None:
+        await self._save_crypto_state()
         await self.stop_sync()
         self.events.close()
         await self.api.close()
