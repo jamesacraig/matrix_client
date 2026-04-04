@@ -10,6 +10,15 @@ from textual.app import App
 from matrix_client.client import MatrixClient
 from matrix_client.tui.screens import LoginScreen, MainScreen
 
+_LOG_FILE = os.environ.get("MATRIX_LOG", "matrix_tui.log")
+
+# Set up file logging before anything else
+logging.basicConfig(
+    filename=_LOG_FILE,
+    level=logging.INFO,
+    format="%(asctime)s %(name)s %(levelname)s: %(message)s",
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,6 +38,7 @@ class MatrixTUI(App):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
+        logger.info("TUI starting, log file: %s", _LOG_FILE)
         self.matrix: MatrixClient | None = None
         self.matrix_homeserver: str = ""
         self.default_homeserver = os.environ.get(
