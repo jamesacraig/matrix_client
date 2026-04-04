@@ -242,10 +242,15 @@ async def recover_from_backup(client, recovery_key_str: str) -> int:
     if not encrypted:
         raise ValueError(f"Backup secret not encrypted for key {default_key_id}")
 
-    backup_private_key = decrypt_secret_storage(
+    backup_private_key_raw = decrypt_secret_storage(
         storage_key, encrypted, "m.megolm_backup.v1"
     )
-    logger.info("Backup private key decrypted from secret storage")
+    # The backup key is stored as base64 in secret storage
+    try:
+        backup_private_key = _b64decode(backup_private_key_raw.decode("utf-8"))
+    except Exception:
+        backup_private_key = backup_private_key_raw
+    logger.info("Backup private key decrypted (%d bytes)", len(backup_private_key))
 
     # 4. Get the current backup version
     backup_version = await client.api.get_backup_version()
@@ -259,12 +264,24 @@ async def recover_from_backup(client, recovery_key_str: str) -> int:
 
     # 6. Decrypt each session and store
     recovered = 0
+    failed = 0
     rooms = backup_keys.get("rooms", {})
+    total_sessions = sum(
+        len(rd.get("sessions", {})) for rd in rooms.values()
+    )
+    logger.info(
+        "Backup contains %d rooms, %d sessions", len(rooms), total_sessions
+    )
+
     for room_id, room_data in rooms.items():
         sessions = room_data.get("sessions", {})
         for session_id, session_entry in sessions.items():
             try:
                 session_data = session_entry.get("session_data", {})
+                if not session_data:
+                    logger.info("Empty session_data for %s/%s", room_id, session_id)
+                    failed += 1
+                    continue
                 decrypted = decrypt_backup_session(
                     backup_private_key, session_data
                 )
@@ -275,11 +292,18 @@ async def recover_from_backup(client, recovery_key_str: str) -> int:
                         room_id, session_key, sender_key
                     )
                     recovered += 1
-            except Exception:
-                logger.debug(
-                    "Failed to decrypt backup session %s in %s",
-                    session_id, room_id, exc_info=True,
+                else:
+                    logger.info(
+                        "No session_key in decrypted backup for %s/%s: keys=%s",
+                        room_id, session_id, list(decrypted.keys()),
+                    )
+                    failed += 1
+            except Exception as e:
+                logger.info(
+                    "Failed to decrypt backup session %s in %s: %s",
+                    session_id, room_id, e,
                 )
+                failed += 1
 
-    logger.info("Recovered %d sessions from backup", recovered)
+    logger.info("Recovered %d sessions, %d failed", recovered, failed)
     return recovered
