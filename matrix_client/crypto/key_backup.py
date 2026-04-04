@@ -75,6 +75,16 @@ def _base58_decode(s: str) -> bytes:
     return bytes(leading_ones) + bytes(result)
 
 
+def _derive_pk_keys(shared_secret: bytes) -> tuple[bytes, bytes, bytes]:
+    """Derive AES key (32), MAC key (32), and IV (16) for PkEncryption.
+
+    Uses HKDF-SHA-256 with a SINGLE zero byte as salt and empty info,
+    matching libolm/vodozemac's implementation.
+    """
+    derived = hkdf_derive(shared_secret, info=b"", length=80, salt=b"\x00")
+    return derived[:32], derived[32:64], derived[64:80]
+
+
 def decrypt_secret_storage(
     storage_key: bytes,
     encrypted: dict,
@@ -125,22 +135,16 @@ def decrypt_backup_session(
     ciphertext = _b64decode(session_data["ciphertext"])
     mac = _b64decode(session_data["mac"])
 
-    # ECDH with the ephemeral key
     backup_key = Curve25519Keypair.from_private_bytes(backup_private_key)
     shared_secret = backup_key.diffie_hellman(ephemeral_pub)
 
-    # HKDF to derive AES key (32) + MAC key (32) + IV (16) = 80 bytes
-    derived = hkdf_derive(shared_secret, info=b"", length=80, salt=b"\x00" * 32)
-    aes_key = derived[:32]
-    hmac_key = derived[32:64]
-    iv = derived[64:80]
+    aes_key, hmac_key, iv = _derive_pk_keys(shared_secret)
 
-    # Verify MAC (8-byte truncated)
-    expected_mac = hmac_sha256(hmac_key, ciphertext)[:8]
+    # MAC on empty message (libolm/vodozemac compatibility — known quirk)
+    expected_mac = hmac_sha256(hmac_key, b"")[:8]
     if expected_mac != mac:
         raise ValueError("Backup session MAC verification failed")
 
-    # Decrypt
     plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)
     return json.loads(plaintext)
 
@@ -156,24 +160,16 @@ def encrypt_backup_session(
 
     Returns {"ephemeral": "...", "ciphertext": "...", "mac": "..."} for upload.
     """
-    # Generate ephemeral key
     ephemeral = Curve25519Keypair.generate()
-
-    # ECDH with backup public key
     shared_secret = ephemeral.diffie_hellman(backup_public_key)
 
-    # HKDF to derive AES key (32) + MAC key (32) + IV (16) = 80 bytes
-    derived = hkdf_derive(shared_secret, info=b"", length=80, salt=b"\x00" * 32)
-    aes_key = derived[:32]
-    hmac_key = derived[32:64]
-    iv = derived[64:80]
+    aes_key, hmac_key, iv = _derive_pk_keys(shared_secret)
 
-    # Encrypt the session data JSON
     plaintext = json.dumps(session_data).encode("utf-8")
     ciphertext = aes_cbc_encrypt(aes_key, iv, plaintext)
 
-    # MAC (8-byte truncated)
-    mac = hmac_sha256(hmac_key, ciphertext)[:8]
+    # MAC on empty message (libolm/vodozemac compatibility — known quirk)
+    mac = hmac_sha256(hmac_key, b"")[:8]
 
     return {
         "ephemeral": _b64encode(ephemeral.public_key),

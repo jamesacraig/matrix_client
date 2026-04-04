@@ -129,18 +129,19 @@ class TestBackupSessionEncryptDecrypt:
         with pytest.raises(ValueError, match="MAC verification failed"):
             decrypt_backup_session(wrong_key.private_key_bytes, encrypted)
 
-    def test_tampered_ciphertext_fails(self):
-        """Tampered ciphertext fails MAC check."""
+    def test_tampered_mac_fails(self):
+        """Tampered MAC fails verification."""
         backup_key = Curve25519Keypair.generate()
         encrypted = encrypt_backup_session(
             backup_key.public_key, {"session_key": "secret"}
         )
 
-        # Tamper with ciphertext
-        raw = _b64decode(encrypted["ciphertext"])
+        # Tamper with MAC (MAC is on empty message per libolm compat,
+        # so tampering ciphertext won't fail MAC — tamper MAC instead)
+        raw = _b64decode(encrypted["mac"])
         tampered = bytearray(raw)
         tampered[0] ^= 0xFF
-        encrypted["ciphertext"] = _b64encode(bytes(tampered))
+        encrypted["mac"] = _b64encode(bytes(tampered))
 
         with pytest.raises(ValueError, match="MAC verification failed"):
             decrypt_backup_session(backup_key.private_key_bytes, encrypted)
@@ -205,16 +206,8 @@ class TestBackupSessionEncryptDecrypt:
 
 @pytest.mark.skipif(not HAS_LIBOLM, reason="python-olm not installed")
 class TestBackupInteropWithLibolm:
-    """Cross-implementation backup tests with libolm's PkEncryption.
+    """Cross-implementation backup tests with libolm's PkEncryption."""
 
-    NOTE: These tests are currently xfail because libolm's PkEncryption
-    uses a different HKDF key derivation than our implementation. The
-    backup format is documented but the exact crypto differs. Our self-
-    to-self backup works correctly and the /recover command should work
-    against real server backups (which use the same scheme Element uses).
-    """
-
-    @pytest.mark.xfail(reason="HKDF derivation differs from libolm PkEncryption")
     def test_ours_encrypt_libolm_decrypt(self):
         """We encrypt a session, libolm decrypts it."""
         # libolm generates the backup key
@@ -241,7 +234,6 @@ class TestBackupInteropWithLibolm:
         decrypted = json.loads(plaintext)
         assert decrypted == session_data
 
-    @pytest.mark.xfail(reason="HKDF derivation differs from libolm PkEncryption")
     def test_libolm_encrypt_ours_decrypt(self):
         """libolm encrypts a session, we decrypt it."""
         # We generate the backup key
@@ -270,7 +262,6 @@ class TestBackupInteropWithLibolm:
         )
         assert decrypted == session_data
 
-    @pytest.mark.xfail(reason="HKDF derivation differs from libolm PkEncryption")
     def test_real_megolm_session_via_libolm_backup(self):
         """Full round-trip: create Megolm session, backup via libolm, restore via us."""
         from matrix_client.crypto._megolm_session import (
@@ -278,18 +269,17 @@ class TestBackupInteropWithLibolm:
             OutboundGroupSession,
         )
 
-        # Create and use a real Megolm session
         outbound = OutboundGroupSession()
+        # Get session key BEFORE encrypting (so it starts at index 0)
+        session_key = outbound.session_key
         ct = outbound.encrypt("backed up message")
 
-        # libolm holds the backup key
         pk_decrypt = olm.PkDecryption()
         backup_pub = _b64decode(pk_decrypt.public_key)
 
-        # We encrypt the session for backup
         session_data = {
             "algorithm": "m.megolm.v1.aes-sha2",
-            "session_key": outbound.session_key,
+            "session_key": session_key,
             "session_id": outbound.session_id,
             "sender_key": "test_sender",
         }
@@ -309,23 +299,21 @@ class TestBackupInteropWithLibolm:
         plaintext, idx = inbound.decrypt(ct)
         assert plaintext == "backed up message"
 
-    @pytest.mark.xfail(reason="HKDF derivation differs from libolm PkEncryption")
     def test_libolm_backup_restore_real_session(self):
         """Full round-trip: libolm creates Megolm session, backs up, we restore."""
         from matrix_client.crypto._megolm_session import InboundGroupSession
 
-        # libolm creates a Megolm session
         libolm_out = olm.OutboundGroupSession()
+        # Get session key BEFORE encrypting
+        session_key = libolm_out.session_key
         ct = libolm_out.encrypt("libolm backed up")
 
-        # We hold the backup key
         backup_key = Curve25519Keypair.generate()
 
-        # libolm encrypts for backup
         pk_encrypt = olm.PkEncryption(backup_key.public_key_base64)
         session_data = json.dumps({
             "algorithm": "m.megolm.v1.aes-sha2",
-            "session_key": libolm_out.session_key,
+            "session_key": session_key,
             "session_id": libolm_out.id,
             "sender_key": "libolm_sender",
         })
