@@ -75,14 +75,13 @@ class Session:
     ) -> Session:
         """Create an outbound session (we are the initiator).
 
-        Performs the Triple DH key agreement per Olm spec:
-          DH1 = DH(our_identity, their_one_time)
-          DH2 = DH(our_base, their_identity)
-          DH3 = DH(our_base, their_one_time)
-
-        Then derives initial root key + chain key via HKDF(salt=0, info="OLM_ROOT").
+        Per Olm spec:
+          1. Triple DH → shared secret S
+          2. HKDF(S, "", "OLM_ROOT", 64) → R_0 + C_{0,0}
+          3. Generate ratchet key T_0 (included in message for receiver)
+          4. Use C_{0,0} directly as sending chain — NO DH ratchet at setup
         """
-        # Generate ephemeral base key
+        # Generate ephemeral base key (E_A)
         base_key = Curve25519Keypair.generate()
 
         # Triple DH
@@ -93,19 +92,17 @@ class Session:
         shared_secret = dh1 + dh2 + dh3
 
         # Derive initial root key and chain key (64 bytes total)
-        # Per spec: HKDF(salt=0, ikm=S, info="OLM_ROOT", L=64)
         derived = hkdf_derive(shared_secret, info=_INIT_INFO, length=64)
         root_key = derived[:32]
-        initial_chain_key = derived[32:64]
+        chain_key = derived[32:64]
 
-        # Generate our first ratchet key (T_0) and perform initial
-        # DH ratchet step against their IDENTITY key (per spec)
+        # Generate ratchet key T_0 — included in the message for the
+        # receiver. Per spec, NO DH ratchet step happens here; C_{0,0}
+        # is used directly as the sending chain key.
         our_ratchet_key = Curve25519Keypair.generate()
-        dh_output = our_ratchet_key.diffie_hellman(their_identity_key)
-        root_key, chain_key = advance_root(root_key, dh_output)
 
         # Compute stable session ID from the initial root key
-        sid = _b64encode(hashlib.sha256(derived[:32]).digest())
+        sid = _b64encode(hashlib.sha256(root_key).digest())
 
         ratchet = RatchetState(
             root_key=root_key,
@@ -133,10 +130,12 @@ class Session:
     ) -> Session:
         """Create an inbound session from a pre-key message.
 
-        Performs the matching Triple DH:
-          DH1 = DH(our_one_time, their_identity)
-          DH2 = DH(our_identity, their_base)
-          DH3 = DH(our_one_time, their_base)
+        Per Olm spec:
+          1. Matching Triple DH → same shared secret S
+          2. HKDF → same R_0 + C_{0,0}
+          3. Extract sender's ratchet key T_0 from message
+          4. Use C_{0,0} as receiving chain — NO DH ratchet at setup
+          5. Store T_0 for DH ratchet when we want to send
         """
         dh1 = our_one_time_key.diffie_hellman(their_identity_key)
         dh2 = our_identity_key.diffie_hellman(their_base_key)
@@ -147,28 +146,24 @@ class Session:
         # Derive initial root key and chain key (same as sender)
         derived = hkdf_derive(shared_secret, info=_INIT_INFO, length=64)
         root_key = derived[:32]
+        chain_key = derived[32:64]
 
         # Compute stable session ID (same as sender)
-        sid = _b64encode(hashlib.sha256(derived[:32]).digest())
+        sid = _b64encode(hashlib.sha256(root_key).digest())
 
-        # Extract the sender's ratchet key from the inner message
+        # Extract the sender's ratchet key T_0 from the inner message
         _, _, _, inner_message = decode_pre_key_message(pre_key_message)
         their_ratchet_key, _, _, _ = decode_olm_message(inner_message)
-
-        # Compute the same DH ratchet step the sender did:
-        # sender DH'd their ratchet key against OUR IDENTITY key
-        dh_output = our_identity_key.diffie_hellman(their_ratchet_key)
-        root_key, chain_key = advance_root(root_key, dh_output)
 
         ratchet = RatchetState(
             root_key=root_key,
             receiving_chain=ChainState(
                 ratchet_key=their_ratchet_key,
-                chain_key=chain_key,
+                chain_key=chain_key,  # C_{0,0} directly — no DH ratchet
             ),
-            # We use our identity key as the initial ratchet key
-            # (it was the "previous" ratchet key from the receiver's perspective)
-            our_ratchet_key=our_identity_key,
+            # Store our one-time key as the "previous" ratchet key.
+            # When we want to send, we'll DH ratchet: ECDH(T_0, T_1)
+            our_ratchet_key=our_one_time_key,
         )
 
         session = cls(ratchet, is_outbound=False, session_id=sid)

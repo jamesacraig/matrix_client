@@ -97,8 +97,8 @@ class TestVodozemacOlmInterop:
         encrypted = session_a.encrypt(b"hello from vodozemac")
         pre_key = encrypted.to_pre_key()
 
-        # Get raw bytes from vodozemac PreKeyMessage via base64
-        pre_key_bytes = _b64decode(pre_key.to_base64())
+        # Get raw bytes from vodozemac PreKeyMessage via to_any().to_parts()
+        _, pre_key_bytes = pre_key.to_any().to_parts()
         alice_curve_b64 = alice_vz.curve25519_key.to_base64()
         session_b = bob.create_inbound_session(
             pre_key_bytes, their_identity_key=alice_curve_b64
