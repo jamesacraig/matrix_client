@@ -285,14 +285,21 @@ class CryptoManager:
     # -- Encrypt / Decrypt --
 
     def encrypt_room_message(
-        self, room_id: str, content: dict
+        self, room_id: str, content: dict, event_type: str = "m.room.message"
     ) -> dict:
         """Encrypt a message for an E2EE room using Megolm.
 
+        H4: Per Matrix spec, the encrypted plaintext includes room_id and
+        type so the receiver can verify them against the event metadata.
         Returns the m.room.encrypted event content.
         """
         session = self.get_or_create_outbound_session(room_id)
-        plaintext = json.dumps(content)
+        plaintext_obj = {
+            "type": event_type,
+            "room_id": room_id,
+            "content": content,
+        }
+        plaintext = json.dumps(plaintext_obj)
         ciphertext = session.encrypt(plaintext)
 
         return {

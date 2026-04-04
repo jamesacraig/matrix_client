@@ -161,9 +161,11 @@ class Session:
                 ratchet_key=their_ratchet_key,
                 chain_key=chain_key,  # C_{0,0} directly — no DH ratchet
             ),
-            # Store our one-time key as the "previous" ratchet key.
-            # When we want to send, we'll DH ratchet: ECDH(T_0, T_1)
-            our_ratchet_key=our_one_time_key,
+            # H1 fix: No ratchet key yet. The first encrypt() will generate
+            # T_1 and DH(T_1, T_0) to create the sending chain. Setting
+            # this to None prevents incorrect DH if perform_dh_ratchet
+            # were called before we've sent.
+            our_ratchet_key=None,
         )
 
         session = cls(ratchet, is_outbound=False, session_id=sid)

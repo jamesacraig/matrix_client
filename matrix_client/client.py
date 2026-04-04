@@ -387,14 +387,50 @@ class MatrixClient:
                     if not dev:
                         continue
 
-                    # Extract the one-time key
+                    # Extract and verify the one-time key
                     for key_id, key_obj in key_data.items():
                         if key_id.startswith("signed_curve25519:"):
-                            otk = key_obj.get("key", "") if isinstance(key_obj, dict) else key_obj
-                            if otk:
-                                self._crypto.create_olm_session(
-                                    dev.curve25519_key, otk
+                            if not isinstance(key_obj, dict):
+                                continue
+                            otk = key_obj.get("key", "")
+                            if not otk:
+                                continue
+                            # H5: Verify the OTK signature against the
+                            # device's known Ed25519 key
+                            from matrix_client.crypto_manager import (
+                                _canonical_json,
+                                _verify_device_signature,
+                            )
+                            from matrix_client.crypto._keys import (
+                                Ed25519Keypair,
+                                _b64decode,
+                            )
+                            sigs = key_obj.get("signatures", {})
+                            dev_sigs = sigs.get(dev.user_id, {})
+                            sig_b64 = dev_sigs.get(
+                                f"ed25519:{dev.device_id}", ""
+                            )
+                            if sig_b64:
+                                check_json = _canonical_json(key_obj)
+                                if not Ed25519Keypair.verify(
+                                    _b64decode(dev.ed25519_key),
+                                    _b64decode(sig_b64),
+                                    check_json.encode("utf-8"),
+                                ):
+                                    logger.warning(
+                                        "Rejecting OTK from %s:%s — bad signature",
+                                        dev.user_id, dev.device_id,
+                                    )
+                                    continue
+                            else:
+                                logger.warning(
+                                    "Rejecting unsigned OTK from %s:%s",
+                                    dev.user_id, dev.device_id,
                                 )
+                                continue
+                            self._crypto.create_olm_session(
+                                dev.curve25519_key, otk
+                            )
                             break
 
         # Share the Megolm session key with each device

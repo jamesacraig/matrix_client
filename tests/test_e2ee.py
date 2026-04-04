@@ -55,8 +55,11 @@ class TestCryptoManager:
 
         # Receiver decrypts
         encrypted["room_id"] = room_id
-        decrypted = receiver.decrypt_room_event(encrypted)
-        assert decrypted == content
+        decrypted = receiver.decrypt_room_event(encrypted, expected_room_id=room_id)
+        # H4: plaintext now wraps content with type and room_id
+        assert decrypted["content"] == content
+        assert decrypted["room_id"] == room_id
+        assert decrypted["type"] == "m.room.message"
 
     def test_device_cache_with_valid_signature(self):
         """N2: Device keys with valid signature are accepted."""
