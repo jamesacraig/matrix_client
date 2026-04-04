@@ -126,6 +126,11 @@ class MatrixClient:
         if self._crypto and hasattr(response, 'device_one_time_keys_count'):
             await self._replenish_otks(response.device_one_time_keys_count)
 
+        # Handle device list changes — re-query keys for changed users
+        # and invalidate outbound Megolm sessions so keys get re-shared
+        if self._crypto and response.device_lists_changed:
+            await self._handle_device_list_changes(response.device_lists_changed)
+
         for room_data in response.rooms_join:
             await self._process_room_join(room_data)
         for room_data in response.rooms_invite:
@@ -321,6 +326,44 @@ class MatrixClient:
             self._crypto.account.mark_keys_as_published()
             await self.api.upload_keys(one_time_keys=otk_payload)
             logger.info("Replenished %d one-time keys (was %d)", to_generate, current)
+
+    async def _handle_device_list_changes(self, changed_users: list[str]) -> None:
+        """Process device list changes from sync.
+
+        When a user's device list changes, we re-query their keys and
+        invalidate any outbound Megolm sessions for rooms they're in,
+        so the next send will create a new session shared with all
+        current devices.
+        """
+        if not changed_users:
+            return
+
+        # Re-query device keys for changed users
+        try:
+            resp = await self.api.query_keys(changed_users)
+            self._crypto.update_device_cache(resp)
+        except Exception:
+            logger.warning("Failed to re-query keys for changed devices", exc_info=True)
+            return
+
+        # Invalidate outbound Megolm sessions for rooms containing these users
+        rooms = await self.store.get_all_rooms()
+        for room_id, room in rooms.items():
+            if ("m.room.encryption", "") not in room.state:
+                continue
+            room_members = set(
+                uid for uid, m in room.members.items() if m == "join"
+            )
+            if room_members.intersection(changed_users):
+                # Invalidate: remove the outbound session so a new one
+                # is created and shared on next send
+                if room_id in self._crypto._outbound_group_sessions:
+                    del self._crypto._outbound_group_sessions[room_id]
+                    self._crypto._session_shared.pop(room_id, None)
+                    logger.info(
+                        "Invalidated Megolm session for %s (device list changed)",
+                        room_id,
+                    )
 
     async def _room_is_encrypted(self, room_id: str) -> bool:
         """Check if a room has encryption enabled."""

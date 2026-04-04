@@ -68,17 +68,30 @@ class MatrixAPI:
         params: dict | None = None,
         timeout: float = 60.0,
     ) -> dict:
-        response = await self._client.request(
-            method,
-            self._url(path),
-            headers=self._headers(),
-            json=json,
-            params=params,
-            timeout=timeout,
-        )
-        if response.status_code >= 400:
-            raise MatrixAPIError.from_response(response)
-        return response.json()
+        import asyncio as _asyncio
+
+        for attempt in range(5):
+            response = await self._client.request(
+                method,
+                self._url(path),
+                headers=self._headers(),
+                json=json,
+                params=params,
+                timeout=timeout,
+            )
+            if response.status_code == 429:
+                # Rate limited — respect retry_after_ms if provided
+                try:
+                    retry_ms = response.json().get("retry_after_ms", 5000)
+                except Exception:
+                    retry_ms = 5000
+                await _asyncio.sleep(retry_ms / 1000)
+                continue
+            if response.status_code >= 400:
+                raise MatrixAPIError.from_response(response)
+            return response.json()
+        # Exhausted retries
+        raise MatrixAPIError.from_response(response)
 
     # -- Authentication --
 
