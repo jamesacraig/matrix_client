@@ -179,6 +179,23 @@ class MessageInput(Input):
             self.value = ""
 
 
+class StatusBar(Static):
+    """Bottom status bar showing connection state."""
+
+    DEFAULT_CSS = """
+    StatusBar {
+        dock: bottom;
+        height: 1;
+        padding: 0 1;
+        background: $surface;
+        color: $text-muted;
+    }
+    """
+
+    def set_status(self, text: str) -> None:
+        self.update(f"[dim]{_escape_markup(text)}[/dim]")
+
+
 def _short_sender(sender: str) -> str:
     """@user:server.com → @user"""
     if ":" in sender:

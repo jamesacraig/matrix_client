@@ -62,14 +62,24 @@ class MatrixTUI(App):
 
         self.push_screen(LoginScreen())
 
-    async def do_login(self, username: str, password: str) -> None:
+    async def do_login(
+        self,
+        username: str,
+        password: str,
+        on_status: "Callable[[str], None] | None" = None,
+    ) -> None:
         """Create the MatrixClient, log in, and run an initial sync."""
+        _status = on_status or (lambda s: None)
+        _status("Logging in...")
         self.matrix = MatrixClient(self.matrix_homeserver, enable_e2ee=True)
+        # Wire status callback to protocol layer for 429 feedback
+        self.matrix.api._on_status = on_status
         await self.matrix.login(username, password)
+        _status("Syncing...")
         # Initial sync to populate room list (short timeout, no long-poll)
         resp = await self.matrix.api.sync(timeout_ms=0)
         await self.matrix.store.set_sync_token(resp.next_batch)
-        # Process initial sync data into the store
+        _status("Processing...")
         await self.matrix._process_sync(resp)
         logger.info("Logged in as %s, %d rooms", self.matrix.user_id, len(resp.rooms_join))
 

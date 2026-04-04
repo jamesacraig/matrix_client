@@ -45,10 +45,12 @@ class MatrixAPI:
         self,
         homeserver: str,
         http_client: httpx.AsyncClient | None = None,
+        on_status: "Callable[[str], None] | None" = None,
     ) -> None:
         self.homeserver = homeserver.rstrip("/")
         self._client = http_client or httpx.AsyncClient()
         self._access_token: str | None = None
+        self._on_status = on_status
 
     def _url(self, path: str) -> str:
         return f"{self.homeserver}{API_PREFIX}{path}"
@@ -80,12 +82,16 @@ class MatrixAPI:
                 timeout=timeout,
             )
             if response.status_code == 429:
-                # Rate limited — respect retry_after_ms if provided
                 try:
                     retry_ms = response.json().get("retry_after_ms", 5000)
                 except Exception:
                     retry_ms = 5000
-                await _asyncio.sleep(retry_ms / 1000)
+                retry_secs = retry_ms / 1000
+                if self._on_status:
+                    self._on_status(f"Rate limited (retrying in {retry_secs:.0f}s)")
+                await _asyncio.sleep(retry_secs)
+                if self._on_status:
+                    self._on_status("Reconnecting...")
                 continue
             if response.status_code >= 400:
                 raise MatrixAPIError.from_response(response)

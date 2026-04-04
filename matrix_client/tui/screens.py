@@ -23,6 +23,7 @@ from matrix_client.tui.widgets import (
     MessageTimeline,
     RoomHeader,
     RoomList,
+    StatusBar,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,10 +91,13 @@ class LoginScreen(Screen):
             error_label.update("All fields are required")
             return
 
-        error_label.update("Logging in...")
+        def _login_status(text: str) -> None:
+            error_label.update(text)
+
+        error_label.update("Connecting...")
         try:
             self.app.matrix_homeserver = homeserver
-            await self.app.do_login(username, password)
+            await self.app.do_login(username, password, on_status=_login_status)
             self.app.push_screen(MainScreen())
         except Exception as e:
             logger.exception("Login failed")
@@ -122,14 +126,20 @@ class MainScreen(Screen):
             yield RoomHeader(id="room-header")
             yield MessageTimeline(id="timeline")
             yield MessageInput(id="msg-input")
+        yield StatusBar(id="status-bar")
 
     async def on_mount(self) -> None:
+        # Wire protocol status callback to the status bar
+        self._set_status("Syncing...")
+        if self.app.matrix and self.app.matrix.api:
+            self.app.matrix.api._on_status = self._set_status
         # Populate room list from initial sync state
         await self._refresh_room_list()
         # Show status view by default
         header = self.query_one("#room-header", RoomHeader)
         header.update("[bold]Status[/bold]")
         await self._show_status_view(self.query_one("#timeline", MessageTimeline))
+        self._set_status("Connected")
         # Start sync loop
         await self.app.matrix.start_sync()
         # Start event listener
@@ -414,6 +424,13 @@ class MainScreen(Screen):
         """Show a local system message in the timeline."""
         timeline = self.query_one("#timeline", MessageTimeline)
         timeline.append_system(text)
+
+    def _set_status(self, text: str) -> None:
+        """Update the status bar text."""
+        try:
+            self.query_one("#status-bar", StatusBar).set_status(text)
+        except Exception:
+            pass  # Status bar might not be mounted yet
 
 
 def _format_fingerprint(key_b64: str) -> str:
