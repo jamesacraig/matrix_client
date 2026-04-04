@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 
 from matrix_client.crypto._cipher import (
+    aes_cbc_decrypt,
+    aes_cbc_encrypt,
     derive_olm_message_keys,
     hkdf_derive,
     hmac_sha256,
-    olm_decrypt,
-    olm_encrypt,
+    hmac_sha256_verify,
 )
 from matrix_client.crypto._keys import Curve25519Keypair, _b64encode
 from matrix_client.crypto._olm_message import (
@@ -30,7 +31,7 @@ from matrix_client.crypto._olm_ratchet import (
 )
 
 
-# HKDF info for initial shared secret derivation
+# HKDF info for initial shared secret derivation (salt=0, per spec)
 _INIT_INFO = b"OLM_ROOT"
 
 
@@ -41,10 +42,16 @@ class Session:
     Account.create_inbound_session(), not directly.
     """
 
-    def __init__(self, ratchet: RatchetState, is_outbound: bool) -> None:
+    def __init__(
+        self,
+        ratchet: RatchetState,
+        is_outbound: bool,
+        session_id: str = "",
+    ) -> None:
         self._ratchet = ratchet
         self._is_outbound = is_outbound
         self._has_received = False
+        self._session_id = session_id
         # Pre-key message fields (only for outbound before first message)
         self._base_key: bytes | None = None
         self._their_one_time_key: bytes | None = None
@@ -52,10 +59,8 @@ class Session:
 
     @property
     def session_id(self) -> str:
-        """Session ID derived from the initial root key."""
-        # Use SHA-256 of the root key as session ID
-        digest = hashlib.sha256(self._ratchet.root_key).digest()
-        return _b64encode(digest)
+        """Stable session ID set at creation time."""
+        return self._session_id
 
     @property
     def has_received_message(self) -> bool:
@@ -70,10 +75,12 @@ class Session:
     ) -> Session:
         """Create an outbound session (we are the initiator).
 
-        Performs the Triple DH key agreement:
+        Performs the Triple DH key agreement per Olm spec:
           DH1 = DH(our_identity, their_one_time)
           DH2 = DH(our_base, their_identity)
           DH3 = DH(our_base, their_one_time)
+
+        Then derives initial root key + chain key via HKDF(salt=0, info="OLM_ROOT").
         """
         # Generate ephemeral base key
         base_key = Curve25519Keypair.generate()
@@ -85,14 +92,20 @@ class Session:
 
         shared_secret = dh1 + dh2 + dh3
 
-        # Derive initial root key
-        root_key = hkdf_derive(shared_secret, info=_INIT_INFO, length=32)
+        # Derive initial root key and chain key (64 bytes total)
+        # Per spec: HKDF(salt=0, ikm=S, info="OLM_ROOT", L=64)
+        derived = hkdf_derive(shared_secret, info=_INIT_INFO, length=64)
+        root_key = derived[:32]
+        initial_chain_key = derived[32:64]
 
-        # Set up the initial ratchet with their identity key as the
-        # first receiving ratchet key, and do a DH ratchet step
+        # Generate our first ratchet key (T_0) and perform initial
+        # DH ratchet step against their IDENTITY key (per spec)
         our_ratchet_key = Curve25519Keypair.generate()
-        dh_output = our_ratchet_key.diffie_hellman(their_one_time_key)
+        dh_output = our_ratchet_key.diffie_hellman(their_identity_key)
         root_key, chain_key = advance_root(root_key, dh_output)
+
+        # Compute stable session ID from the initial root key
+        sid = _b64encode(hashlib.sha256(derived[:32]).digest())
 
         ratchet = RatchetState(
             root_key=root_key,
@@ -103,7 +116,7 @@ class Session:
             our_ratchet_key=our_ratchet_key,
         )
 
-        session = cls(ratchet, is_outbound=True)
+        session = cls(ratchet, is_outbound=True, session_id=sid)
         session._base_key = base_key.public_key
         session._their_one_time_key = their_one_time_key
         session._our_identity_key = our_identity_key.public_key
@@ -131,17 +144,20 @@ class Session:
 
         shared_secret = dh1 + dh2 + dh3
 
-        # Derive initial root key (same as sender)
-        root_key = hkdf_derive(shared_secret, info=_INIT_INFO, length=32)
+        # Derive initial root key and chain key (same as sender)
+        derived = hkdf_derive(shared_secret, info=_INIT_INFO, length=64)
+        root_key = derived[:32]
 
-        # The sender did a DH ratchet using their ratchet key against
-        # our one-time key. We need to extract that ratchet key from
-        # the inner message to set up our receiving chain.
+        # Compute stable session ID (same as sender)
+        sid = _b64encode(hashlib.sha256(derived[:32]).digest())
+
+        # Extract the sender's ratchet key from the inner message
         _, _, _, inner_message = decode_pre_key_message(pre_key_message)
         their_ratchet_key, _, _, _ = decode_olm_message(inner_message)
 
-        # Compute the same DH ratchet step the sender did
-        dh_output = our_one_time_key.diffie_hellman(their_ratchet_key)
+        # Compute the same DH ratchet step the sender did:
+        # sender DH'd their ratchet key against OUR IDENTITY key
+        dh_output = our_identity_key.diffie_hellman(their_ratchet_key)
         root_key, chain_key = advance_root(root_key, dh_output)
 
         ratchet = RatchetState(
@@ -150,10 +166,12 @@ class Session:
                 ratchet_key=their_ratchet_key,
                 chain_key=chain_key,
             ),
-            our_ratchet_key=our_one_time_key,
+            # We use our identity key as the initial ratchet key
+            # (it was the "previous" ratchet key from the receiver's perspective)
+            our_ratchet_key=our_identity_key,
         )
 
-        session = cls(ratchet, is_outbound=False)
+        session = cls(ratchet, is_outbound=False, session_id=sid)
         return session
 
     def encrypt(self, plaintext: str | bytes) -> OlmMessage:
@@ -182,21 +200,19 @@ class Session:
 
         message_key, chain_index = encrypt_message(self._ratchet, plaintext)
 
-        # Encrypt the plaintext
+        # Derive encryption keys
         aes_key, hmac_key, iv = derive_olm_message_keys(message_key)
-        from matrix_client.crypto._cipher import aes_cbc_encrypt
-
         ciphertext = aes_cbc_encrypt(aes_key, iv, plaintext)
 
-        # Encode the inner message (type 1 format)
+        # Encode the inner message (type 1 format) — MAC placeholder first
         ratchet_key = self._ratchet.sending_chain.ratchet_key
         inner_body = encode_olm_message(
             ratchet_key=ratchet_key,
             chain_index=chain_index,
             ciphertext=ciphertext,
-            mac=b"",  # placeholder — MAC computed over the full message
+            mac=b"",  # placeholder — MAC computed over the full body
         )
-        # Compute MAC over the message body (excluding the MAC itself)
+        # Per Olm spec: MAC covers version byte + payload (the body before MAC)
         mac = hmac_sha256(hmac_key, inner_body)[:8]
         inner_message = inner_body + mac
 
@@ -234,18 +250,15 @@ class Session:
             self._ratchet, ratchet_key, chain_index
         )
 
-        # Derive encryption keys and verify MAC
+        # Derive encryption keys
         aes_key, hmac_key, iv = derive_olm_message_keys(message_key)
 
-        # Verify MAC: it covers the message body (everything except the MAC)
+        # Verify MAC (constant-time): covers version byte + payload
         body = inner[:-8]
-        expected_mac = hmac_sha256(hmac_key, body)[:8]
-        if expected_mac != mac:
+        if not hmac_sha256_verify(hmac_key, body, mac):
             raise ValueError("MAC verification failed")
 
         # Decrypt
-        from matrix_client.crypto._cipher import aes_cbc_decrypt
-
         plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)
         self._has_received = True
         return plaintext.decode("utf-8")

@@ -10,8 +10,6 @@ from matrix_client.crypto._cipher import (
     hkdf_derive,
     hmac_sha256,
     hmac_sha256_verify,
-    olm_decrypt,
-    olm_encrypt,
 )
 
 
@@ -88,40 +86,6 @@ class TestAESCBC:
         plaintext = b"x" * 16
         ciphertext = aes_cbc_encrypt(key, iv, plaintext)
         assert aes_cbc_decrypt(key, iv, ciphertext) == plaintext
-
-
-class TestOlmEncrypt:
-    def test_roundtrip(self):
-        message_key = os.urandom(32)
-        plaintext = b"secret message"
-        ciphertext, mac = olm_encrypt(message_key, plaintext)
-        decrypted = olm_decrypt(message_key, ciphertext, mac)
-        assert decrypted == plaintext
-
-    def test_mac_is_8_bytes(self):
-        message_key = os.urandom(32)
-        _, mac = olm_encrypt(message_key, b"test")
-        assert len(mac) == 8
-
-    def test_wrong_key_fails(self):
-        key1 = os.urandom(32)
-        key2 = os.urandom(32)
-        ciphertext, mac = olm_encrypt(key1, b"test")
-        try:
-            olm_decrypt(key2, ciphertext, mac)
-            assert False, "Should have failed"
-        except ValueError:
-            pass
-
-    def test_tampered_mac_fails(self):
-        key = os.urandom(32)
-        ciphertext, mac = olm_encrypt(key, b"test")
-        bad_mac = bytes(b ^ 0xFF for b in mac)
-        try:
-            olm_decrypt(key, ciphertext, bad_mac)
-            assert False, "Should have failed"
-        except ValueError:
-            pass
 
 
 class TestDeriveKeys:

@@ -61,17 +61,23 @@ def _encode_varint(value: int) -> bytes:
 
 
 def _decode_varint(data: bytes, offset: int) -> tuple[int, int]:
-    """Decode a varint, returning (value, new_offset)."""
+    """Decode a varint, returning (value, new_offset).
+
+    Limited to 10 bytes (64-bit value) to prevent memory exhaustion (M1).
+    """
     result = 0
     shift = 0
-    while offset < len(data):
+    max_bytes = 10  # protobuf convention
+    for _ in range(max_bytes):
+        if offset >= len(data):
+            raise ValueError("Truncated varint")
         byte = data[offset]
         result |= (byte & 0x7F) << shift
         offset += 1
         if not (byte & 0x80):
             return result, offset
         shift += 7
-    raise ValueError("Truncated varint")
+    raise ValueError("Varint too long")
 
 
 def _encode_field(field_number: int, wire_type: int, data: bytes | int) -> bytes:
@@ -97,6 +103,8 @@ def _decode_fields(data: bytes) -> dict[int, bytes | int]:
             fields[field_number] = value
         elif wire_type == 2:  # length-delimited
             length, offset = _decode_varint(data, offset)
+            if offset + length > len(data):
+                raise ValueError("Truncated length-delimited field")
             fields[field_number] = data[offset : offset + length]
             offset += length
         else:

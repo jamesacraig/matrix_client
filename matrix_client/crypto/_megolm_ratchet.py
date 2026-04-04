@@ -31,17 +31,13 @@ _HASH_SEEDS = [
     b"\x03",  # R3
 ]
 
-# Bit masks for when each part advances
-# R0 advances when bits 0-23 are all zero (every 2^24)
-# R1 advances when bits 0-15 are all zero (every 2^16)
-# R2 advances when bits 0-7 are all zero (every 2^8)
-# R3 advances every step
-_ADVANCE_MASKS = [
-    0x00FFFFFF,  # R0: low 24 bits
-    0x0000FFFF,  # R1: low 16 bits
-    0x000000FF,  # R2: low 8 bits
-    0x00000000,  # R3: always (mask is 0, so counter & mask == 0 always)
-]
+# The number of bits that each part covers
+# R0: bits 24-31 (advances when low 24 bits are 0)
+# R1: bits 16-23 (advances when low 16 bits are 0)
+# R2: bits 8-15  (advances when low 8 bits are 0)
+# R3: bits 0-7   (advances every step)
+_PART_BITS = [24, 16, 8, 0]
+_PART_MASKS = [0x00FFFFFF, 0x0000FFFF, 0x000000FF, 0x00000000]
 
 
 @dataclass
@@ -76,12 +72,13 @@ class MegolmRatchet:
 
     def advance(self) -> None:
         """Advance the ratchet by one step."""
-        self._advance_to(self.counter + 1)
+        self._advance_single()
 
     def advance_to(self, target: int) -> None:
         """Advance the ratchet to a specific counter value.
 
         Uses the hierarchical structure to skip efficiently.
+        Worst case is ~1020 HMAC operations regardless of gap size.
         """
         if target < self.counter:
             raise ValueError(
@@ -89,23 +86,61 @@ class MegolmRatchet:
             )
         if target == self.counter:
             return
-        self._advance_to(target)
+        self._advance_to_efficient(target)
 
-    def _advance_to(self, target: int) -> None:
-        """Internal: advance to target counter, using hierarchical skipping."""
+    def _advance_single(self) -> None:
+        """Advance by exactly one step."""
+        next_counter = self.counter + 1
+        # Find the highest-level part that triggers at this step
+        for i in range(4):
+            if i == 3 or next_counter & _PART_MASKS[i] == 0:
+                self.parts[i] = hmac_sha256(self.parts[i], _HASH_SEEDS[i])
+                for j in range(i + 1, 4):
+                    self.parts[j] = hmac_sha256(self.parts[i], _HASH_SEEDS[j])
+                break
+        self.counter = next_counter
+
+    def _advance_to_efficient(self, target: int) -> None:
+        """Efficient skip-ahead using hierarchical reseeding.
+
+        For each part level (R0 through R3), we check if advancing that
+        part would bring us closer to the target without overshooting.
+        By working from the highest level down, we can skip large ranges
+        with a single HMAC at each level.
+        """
         while self.counter < target:
-            # Find the highest-level part that needs to advance at this step.
-            # We process from high (R0) to low (R3). When a higher part
-            # advances, it resets all lower parts.
+            # Find the highest-level part we can safely advance.
+            # Advancing part i jumps by the amount needed to reach
+            # the next boundary for that part.
+            advanced = False
             for i in range(4):
-                if i == 3 or (self.counter + 1) & _ADVANCE_MASKS[i] == 0:
-                    # This is the highest level that advances here.
-                    # Hash this part and reset all parts below it.
-                    self.parts[i] = hmac_sha256(self.parts[i], _HASH_SEEDS[i])
-                    for j in range(i + 1, 4):
-                        self.parts[j] = hmac_sha256(self.parts[i], _HASH_SEEDS[j])
-                    break
-            self.counter += 1
+                # How many steps would advancing part i skip?
+                if i < 3:
+                    step_size = 1 << _PART_BITS[i]
+                    # Where is the next boundary for part i?
+                    next_boundary = ((self.counter >> _PART_BITS[i]) + 1) << _PART_BITS[i]
+                    if next_boundary <= target:
+                        # We can advance to this boundary by stepping
+                        # through the levels below
+                        # But first check: are we aligned for this part?
+                        if self.counter & _PART_MASKS[i] == 0:
+                            # We're at a boundary for part i.
+                            # Advancing part i jumps by step_size.
+                            if self.counter + step_size <= target:
+                                self.parts[i] = hmac_sha256(
+                                    self.parts[i], _HASH_SEEDS[i]
+                                )
+                                for j in range(i + 1, 4):
+                                    self.parts[j] = hmac_sha256(
+                                        self.parts[i], _HASH_SEEDS[j]
+                                    )
+                                self.counter += step_size
+                                advanced = True
+                                break
+
+            if not advanced:
+                # No large skip possible — advance one step
+                self._advance_single()
 
     def export(self) -> tuple[list[bytes], int]:
         """Export the current ratchet state."""

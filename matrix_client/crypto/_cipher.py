@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac as _hmac_mod
 import os
 
 from cryptography.hazmat.primitives import hashes, hmac, padding
@@ -15,7 +16,14 @@ def hkdf_derive(
     length: int = 32,
     salt: bytes = b"",
 ) -> bytes:
-    """Derive key material using HKDF-SHA-256."""
+    """Derive key material using HKDF-SHA-256.
+
+    Per Olm spec:
+      - OLM_ROOT: salt=0 (None)
+      - OLM_RATCHET: salt=previous root key
+      - OLM_KEYS: salt=0 (None)
+      - MEGOLM_KEYS: salt=0 (None)
+    """
     hkdf = HKDF(
         algorithm=hashes.SHA256(),
         length=length,
@@ -49,8 +57,7 @@ def hmac_sha256(key: bytes, data: bytes) -> bytes:
 def hmac_sha256_verify(key: bytes, data: bytes, tag: bytes) -> bool:
     """Verify HMAC-SHA-256 (constant-time). Supports truncated tags."""
     computed = hmac_sha256(key, data)
-    # Support truncated MACs (Olm uses 8-byte truncated)
-    return computed[: len(tag)] == tag
+    return _hmac_mod.compare_digest(computed[: len(tag)], tag)
 
 
 def aes_cbc_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
@@ -71,13 +78,12 @@ def aes_cbc_decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
     return unpadder.update(padded) + unpadder.finalize()
 
 
-# -- Olm-specific combined operations --
+# -- Olm key derivation --
 
 def derive_olm_message_keys(message_key: bytes) -> tuple[bytes, bytes, bytes]:
     """Derive AES key (32), HMAC key (32), and IV (16) from a message key.
 
-    Uses HKDF-SHA-256 with info "OLM_KEYS" to derive 80 bytes,
-    then splits into aes_key (32) + hmac_key (32) + iv (16).
+    Per Olm spec: HKDF-SHA-256(salt=0, ikm=message_key, info="OLM_KEYS", L=80)
     """
     derived = hkdf_derive(message_key, info=b"OLM_KEYS", length=80)
     aes_key = derived[:32]
@@ -86,37 +92,15 @@ def derive_olm_message_keys(message_key: bytes) -> tuple[bytes, bytes, bytes]:
     return aes_key, hmac_key, iv
 
 
-def olm_encrypt(message_key: bytes, plaintext: bytes) -> tuple[bytes, bytes]:
-    """Encrypt using Olm message encryption.
+# -- Megolm key derivation --
 
-    Returns (ciphertext, mac) where mac is 8-byte truncated HMAC-SHA-256.
+def derive_megolm_keys(ratchet_output: bytes) -> tuple[bytes, bytes, bytes]:
+    """Derive AES key (32), HMAC key (32), and IV (16) from Megolm ratchet output.
+
+    Per Megolm spec: HKDF-SHA-256(salt=0, ikm=R_i, info="MEGOLM_KEYS", L=80)
+    R_i is the concatenated ratchet state (128 bytes), fed directly — no pre-hashing.
     """
-    aes_key, hmac_key, iv = derive_olm_message_keys(message_key)
-    ciphertext = aes_cbc_encrypt(aes_key, iv, plaintext)
-    mac = hmac_sha256(hmac_key, ciphertext)[:8]
-    return ciphertext, mac
-
-
-def olm_decrypt(message_key: bytes, ciphertext: bytes, mac: bytes) -> bytes:
-    """Decrypt an Olm-encrypted message.
-
-    Verifies the 8-byte truncated HMAC-SHA-256 before decrypting.
-    """
-    aes_key, hmac_key, iv = derive_olm_message_keys(message_key)
-    expected_mac = hmac_sha256(hmac_key, ciphertext)[:8]
-    if expected_mac != mac:
-        raise ValueError("MAC verification failed")
-    return aes_cbc_decrypt(aes_key, iv, ciphertext)
-
-
-# -- Megolm-specific combined operations --
-
-def derive_megolm_keys(message_key: bytes) -> tuple[bytes, bytes, bytes]:
-    """Derive AES key (32), HMAC key (32), and IV (16) from a Megolm ratchet output.
-
-    Uses HKDF-SHA-256 with info "MEGOLM_KEYS" to derive 80 bytes.
-    """
-    derived = hkdf_derive(message_key, info=b"MEGOLM_KEYS", length=80)
+    derived = hkdf_derive(ratchet_output, info=b"MEGOLM_KEYS", length=80)
     aes_key = derived[:32]
     hmac_key = derived[32:64]
     iv = derived[64:80]

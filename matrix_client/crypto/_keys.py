@@ -117,10 +117,12 @@ class Ed25519Keypair:
 
     @staticmethod
     def verify(public_key: bytes, signature: bytes, message: bytes) -> bool:
-        """Verify an Ed25519 signature. Returns True or raises."""
+        """Verify an Ed25519 signature. Returns True if valid, False otherwise."""
+        from cryptography.exceptions import InvalidSignature
+
         key = Ed25519PublicKey.from_public_bytes(public_key)
         try:
             key.verify(signature, message)
             return True
-        except Exception:
+        except InvalidSignature:
             return False

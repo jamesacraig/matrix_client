@@ -37,3 +37,21 @@ class TestPickle:
         data = {}
         assert unpickle_data(pickle_data(data)) == data
         assert unpickle_data(pickle_data(data, "pw"), "pw") == data
+
+    def test_tampered_ciphertext_rejected(self):
+        """H4: Encrypt-then-MAC detects tampered ciphertext."""
+        from matrix_client.crypto._keys import _b64decode, _b64encode
+        data = {"secret": "data"}
+        pickled = pickle_data(data, passphrase="key")
+        raw = _b64decode(pickled)
+        # Flip a byte in the ciphertext (between iv and mac)
+        tampered = bytearray(raw)
+        tampered[40] ^= 0xFF
+        with pytest.raises(ValueError, match="MAC verification failed"):
+            unpickle_data(_b64encode(bytes(tampered)), passphrase="key")
+
+    def test_wrong_passphrase_fails_mac(self):
+        data = {"secret": "data"}
+        pickled = pickle_data(data, passphrase="correct")
+        with pytest.raises(ValueError, match="MAC verification failed"):
+            unpickle_data(pickled, passphrase="wrong")

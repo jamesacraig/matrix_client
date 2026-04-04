@@ -212,6 +212,65 @@ class MatrixAPI:
         )
         return data["event_id"]
 
+    # -- E2EE: Key management --
+
+    async def upload_keys(
+        self,
+        device_keys: dict | None = None,
+        one_time_keys: dict | None = None,
+    ) -> dict:
+        """Upload device identity keys and/or one-time keys."""
+        body: dict = {}
+        if device_keys is not None:
+            body["device_keys"] = device_keys
+        if one_time_keys is not None:
+            body["one_time_keys"] = one_time_keys
+        return await self._request("POST", "/keys/upload", json=body)
+
+    async def query_keys(
+        self,
+        user_ids: list[str],
+        timeout_ms: int = 10_000,
+    ) -> dict:
+        """Query device keys for a set of users."""
+        device_keys_query = {uid: [] for uid in user_ids}
+        return await self._request("POST", "/keys/query", json={
+            "timeout": timeout_ms,
+            "device_keys": device_keys_query,
+        })
+
+    async def claim_keys(
+        self,
+        user_devices: dict[str, dict[str, str]],
+        timeout_ms: int = 10_000,
+    ) -> dict:
+        """Claim one-time keys for establishing Olm sessions.
+
+        user_devices: {user_id: {device_id: algorithm}} e.g.
+            {"@alice:x": {"DEVID": "signed_curve25519"}}
+        """
+        return await self._request("POST", "/keys/claim", json={
+            "timeout": timeout_ms,
+            "one_time_keys": user_devices,
+        })
+
+    async def send_to_device(
+        self,
+        event_type: str,
+        messages: dict[str, dict[str, dict]],
+        txn_id: str | None = None,
+    ) -> None:
+        """Send to-device events.
+
+        messages: {user_id: {device_id: content}}
+        """
+        txn_id = txn_id or uuid.uuid4().hex
+        await self._request(
+            "PUT",
+            f"/sendToDevice/{event_type}/{txn_id}",
+            json={"messages": messages},
+        )
+
     # -- Lifecycle --
 
     async def close(self) -> None:

@@ -106,6 +106,7 @@ class SyncResponse:
     rooms_join: list[RoomSyncData] = field(default_factory=list)
     rooms_invite: list[RoomSyncData] = field(default_factory=list)
     rooms_leave: list[RoomSyncData] = field(default_factory=list)
+    to_device_events: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> SyncResponse:
@@ -148,9 +149,14 @@ class SyncResponse:
                 timeline_events=timeline_events,
             ))
 
+        to_device = [
+            e for e in data.get("to_device", {}).get("events", [])
+        ]
+
         return cls(
             next_batch=data["next_batch"],
             rooms_join=rooms_join,
             rooms_invite=rooms_invite,
             rooms_leave=rooms_leave,
+            to_device_events=to_device,
         )

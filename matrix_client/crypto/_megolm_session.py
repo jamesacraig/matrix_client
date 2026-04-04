@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
-
 from matrix_client.crypto._cipher import (
     aes_cbc_decrypt,
     aes_cbc_encrypt,
     derive_megolm_keys,
     hmac_sha256,
+    hmac_sha256_verify,
 )
 from matrix_client.crypto._keys import Ed25519Keypair, _b64decode, _b64encode
 from matrix_client.crypto._megolm_ratchet import MegolmRatchet
@@ -54,11 +53,10 @@ class OutboundGroupSession:
         if isinstance(plaintext, str):
             plaintext = plaintext.encode("utf-8")
 
-        # Derive keys from current ratchet state
+        # Per Megolm spec: feed ratchet output (R0||R1||R2||R3) directly
+        # to HKDF — no pre-hashing
         message_key = self._ratchet.message_key
-        aes_key, hmac_key, iv = derive_megolm_keys(
-            hashlib.sha256(message_key).digest()
-        )
+        aes_key, hmac_key, iv = derive_megolm_keys(message_key)
 
         # Encrypt
         ciphertext = aes_cbc_encrypt(aes_key, iv, plaintext)
@@ -85,6 +83,9 @@ class InboundGroupSession:
     Created from a session key shared by the sender.
     """
 
+    # Maximum ratchet advancement to prevent DoS (H2)
+    MAX_ADVANCE = 2**20  # ~1 million messages
+
     def __init__(self, session_key: str) -> None:
         raw = _b64decode(session_key)
         if len(raw) < 4 + 128 + 32:
@@ -98,6 +99,8 @@ class InboundGroupSession:
         self._ratchet = self._initial_ratchet.copy()
         self._signing_public_key = signing_pub
         self._first_known_index = counter
+        # C4: Track decrypted indices to prevent replay
+        self._seen_indices: set[int] = set()
 
     @property
     def session_id(self) -> str:
@@ -137,23 +140,33 @@ class InboundGroupSession:
                 f"{self._first_known_index}"
             )
 
+        # C4: Reject replayed messages
+        if counter in self._seen_indices:
+            raise ValueError(f"Message index {counter} already decrypted (replay)")
+
+        # H2: Bound ratchet advancement to prevent DoS
+        advance_needed = counter - self._initial_ratchet.counter
+        if advance_needed > self.MAX_ADVANCE:
+            raise ValueError(
+                f"Message index {counter} too far ahead "
+                f"(max advance: {self.MAX_ADVANCE})"
+            )
+
         # Advance a copy of the ratchet to the right position
         ratchet = self._initial_ratchet.copy()
         ratchet.advance_to(counter)
 
-        # Derive keys
+        # Per Megolm spec: feed ratchet output directly to HKDF — no pre-hashing
         message_key = ratchet.message_key
-        aes_key, hmac_key, iv = derive_megolm_keys(
-            hashlib.sha256(message_key).digest()
-        )
+        aes_key, hmac_key, iv = derive_megolm_keys(message_key)
 
-        # Verify MAC
-        expected_mac = hmac_sha256(hmac_key, message_body)[:8]
-        if expected_mac != mac:
+        # Verify MAC (constant-time)
+        if not hmac_sha256_verify(hmac_key, message_body, mac):
             raise ValueError("MAC verification failed")
 
         # Decrypt
         plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)
+        self._seen_indices.add(counter)
         return plaintext.decode("utf-8"), counter
 
     def export_at(self, index: int) -> str:

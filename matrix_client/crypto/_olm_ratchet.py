@@ -161,9 +161,10 @@ def decrypt_message(
     ):
         # Need to perform DH ratchet
         if state.receiving_chain is not None:
-            # Skip any remaining keys on the old chain
-            # (we don't know how many, so we don't skip here;
-            #  the old chain's keys are lost)
+            # Any previously-skipped keys from the old chain are retained
+            # in state.skipped_keys (keyed by ratchet_key + index).
+            # We can't pre-compute future keys on the old chain because
+            # we don't know how many messages were sent on it.
             pass
         perform_dh_ratchet(state, their_ratchet_key)
 

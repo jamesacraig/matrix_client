@@ -6,11 +6,14 @@ import asyncio
 import logging
 
 from matrix_client.events import EventBus
-from matrix_client.models import LoginResponse, Room, RoomSyncData
+from matrix_client.models import Event, LoginResponse, Room, RoomSyncData
 from matrix_client.protocol import MatrixAPI
 from matrix_client.store import MemoryStore, Store
 
 logger = logging.getLogger(__name__)
+
+# Number of one-time keys to maintain on the server
+_OTK_TARGET = 50
 
 
 class MatrixClient:
@@ -19,6 +22,8 @@ class MatrixClient:
     This is the main entry point for consumers. Frontends interact with
     rooms and messages through this class, and subscribe to events via
     the `events` bus.
+
+    Pass enable_e2ee=True to enable end-to-end encryption support.
     """
 
     def __init__(
@@ -26,6 +31,7 @@ class MatrixClient:
         homeserver: str,
         store: Store | None = None,
         api: MatrixAPI | None = None,
+        enable_e2ee: bool = False,
     ) -> None:
         self.homeserver = homeserver
         self.api = api or MatrixAPI(homeserver)
@@ -35,6 +41,8 @@ class MatrixClient:
         self._sync_task: asyncio.Task | None = None
         self._user_id: str | None = None
         self._device_id: str | None = None
+        self._enable_e2ee = enable_e2ee
+        self._crypto = None  # CryptoManager, created after login if enabled
 
     @property
     def user_id(self) -> str | None:
@@ -50,10 +58,17 @@ class MatrixClient:
 
     # -- Authentication --
 
+    @property
+    def crypto(self):
+        """Access the CryptoManager (None if E2EE not enabled)."""
+        return self._crypto
+
     async def login(self, user: str, password: str) -> LoginResponse:
         resp = await self.api.login(user, password)
         self._user_id = resp.user_id
         self._device_id = resp.device_id
+        if self._enable_e2ee:
+            await self._setup_crypto()
         return resp
 
     def set_access_token(self, token: str, user_id: str | None = None) -> None:
@@ -103,6 +118,10 @@ class MatrixClient:
                 await asyncio.sleep(5)
 
     async def _process_sync(self, response) -> None:
+        # Handle to-device events (E2EE key sharing)
+        if self._crypto and response.to_device_events:
+            await self._process_to_device(response.to_device_events)
+
         for room_data in response.rooms_join:
             await self._process_room_join(room_data)
         for room_data in response.rooms_invite:
@@ -119,6 +138,7 @@ class MatrixClient:
                 await store.apply_state(room_data.room_id, ev)
             self.events.emit(ev)
         for ev in room_data.timeline_events:
+            ev = self._try_decrypt(ev)
             if isinstance(store, MemoryStore):
                 if ev.is_state:
                     await store.apply_state(room_data.room_id, ev)
@@ -130,7 +150,35 @@ class MatrixClient:
     async def send_message(
         self, room_id: str, body: str, msgtype: str = "m.text"
     ) -> str:
+        # Check if room is encrypted and we have E2EE enabled
+        if self._crypto and await self._room_is_encrypted(room_id):
+            return await self.send_message_encrypted(
+                room_id, {"msgtype": msgtype, "body": body}
+            )
         return await self.api.send_message(room_id, body, msgtype=msgtype)
+
+    async def send_message_encrypted(
+        self, room_id: str, content: dict
+    ) -> str:
+        """Send an encrypted message to a room.
+
+        Handles Megolm session creation, key sharing with room members,
+        and encrypting the content.
+        """
+        if not self._crypto:
+            raise RuntimeError("E2EE not enabled")
+
+        # Ensure room members' devices are known
+        await self._ensure_room_devices(room_id)
+
+        # Ensure Megolm session exists and is shared
+        await self._ensure_session_shared(room_id)
+
+        # Encrypt
+        encrypted_content = self._crypto.encrypt_room_message(room_id, content)
+        return await self.api.send_event(
+            room_id, "m.room.encrypted", encrypted_content
+        )
 
     async def send_event(
         self, room_id: str, event_type: str, content: dict
@@ -159,6 +207,208 @@ class MatrixClient:
 
     async def get_all_rooms(self) -> dict[str, Room]:
         return await self.store.get_all_rooms()
+
+    # -- E2EE internals --
+
+    async def _setup_crypto(self) -> None:
+        """Initialize E2EE after login: create account, upload keys."""
+        from matrix_client.crypto_manager import CryptoManager
+
+        self._crypto = CryptoManager(self._user_id, self._device_id)
+
+        # Upload device keys
+        device_keys = self._crypto.get_device_keys_payload()
+        self._crypto.account.generate_one_time_keys(_OTK_TARGET)
+        otk_payload = self._crypto.get_one_time_keys_payload()
+        self._crypto.account.mark_keys_as_published()
+
+        await self.api.upload_keys(
+            device_keys=device_keys,
+            one_time_keys=otk_payload,
+        )
+        logger.info("Uploaded device keys and %d one-time keys", _OTK_TARGET)
+
+    def _try_decrypt(self, event: Event) -> Event:
+        """Try to decrypt an m.room.encrypted event. Returns original on failure."""
+        if event.type != "m.room.encrypted" or not self._crypto:
+            return event
+        try:
+            content = dict(event.content)
+            content["room_id"] = event.room_id
+            decrypted = self._crypto.decrypt_room_event(content)
+            # Return a new Event with the decrypted content
+            return Event(
+                event_id=event.event_id,
+                type=decrypted.get("type", "m.room.message"),
+                sender=event.sender,
+                room_id=event.room_id,
+                content=decrypted.get("content", decrypted),
+                origin_server_ts=event.origin_server_ts,
+                state_key=event.state_key,
+                unsigned={**event.unsigned, "encrypted": True},
+            )
+        except Exception:
+            logger.debug("Failed to decrypt event %s", event.event_id, exc_info=True)
+            return event
+
+    async def _process_to_device(self, events: list[dict]) -> None:
+        """Process to-device events (room key sharing, etc.)."""
+        for event in events:
+            etype = event.get("type", "")
+            content = event.get("content", {})
+            sender = event.get("sender", "")
+
+            if etype == "m.room.encrypted":
+                # Decrypt the to-device message first
+                try:
+                    content["room_id"] = ""
+                    decrypted = self._crypto.decrypt_room_event(content)
+                    etype = decrypted.get("type", etype)
+                    content = decrypted
+                except Exception:
+                    # Try as Olm message directly
+                    try:
+                        sender_key = content.get("sender_key", "")
+                        our_key = self._crypto.account.curve25519_key
+                        ct_info = content.get("ciphertext", {}).get(our_key, {})
+                        if ct_info:
+                            from matrix_client.crypto._keys import _b64decode
+                            plaintext = self._crypto.receive_olm_message(
+                                sender_key,
+                                ct_info["type"],
+                                _b64decode(ct_info["body"]),
+                            )
+                            import json
+                            decrypted = json.loads(plaintext)
+                            etype = decrypted.get("type", etype)
+                            content = decrypted
+                    except Exception:
+                        logger.debug("Failed to decrypt to-device event", exc_info=True)
+                        continue
+
+            if etype == "m.room_key":
+                room_id = content.get("room_id", "")
+                session_key = content.get("session_key", "")
+                sender_key = event.get("content", {}).get("sender_key", "")
+                if room_id and session_key:
+                    self._crypto.add_inbound_group_session(
+                        room_id, session_key, sender_key
+                    )
+                    logger.info(
+                        "Received room key for %s from %s", room_id, sender
+                    )
+
+    async def _room_is_encrypted(self, room_id: str) -> bool:
+        """Check if a room has encryption enabled."""
+        room = await self.store.get_room(room_id)
+        if room and ("m.room.encryption", "") in room.state:
+            return True
+        return False
+
+    async def _ensure_room_devices(self, room_id: str) -> None:
+        """Query and cache device keys for all members of a room."""
+        room = await self.store.get_room(room_id)
+        if not room:
+            return
+        member_ids = [
+            uid for uid, membership in room.members.items()
+            if membership == "join"
+        ]
+        if not member_ids:
+            return
+
+        # Query device keys
+        response = await self.api.query_keys(member_ids)
+        self._crypto.update_device_cache(response)
+
+    async def _ensure_session_shared(self, room_id: str) -> None:
+        """Ensure the Megolm session is shared with all room members' devices."""
+        room = await self.store.get_room(room_id)
+        if not room:
+            return
+
+        member_ids = [
+            uid for uid, membership in room.members.items()
+            if membership == "join"
+        ]
+        devices = self._crypto.get_all_devices_for_room_members(member_ids)
+        session = self._crypto.get_or_create_outbound_session(room_id)
+
+        # Find devices that need the session key
+        devices_to_share: list = []
+        for dev in devices:
+            if self._crypto.needs_session_share(room_id, dev.curve25519_key):
+                devices_to_share.append(dev)
+
+        if not devices_to_share:
+            return
+
+        # Claim one-time keys for devices without Olm sessions
+        devices_needing_olm = [
+            d for d in devices_to_share
+            if self._crypto.get_olm_session(d.curve25519_key) is None
+        ]
+
+        if devices_needing_olm:
+            claim_request = {}
+            for dev in devices_needing_olm:
+                claim_request.setdefault(dev.user_id, {})[dev.device_id] = (
+                    "signed_curve25519"
+                )
+            claim_response = await self.api.claim_keys(claim_request)
+
+            for user_id, device_keys in claim_response.get("one_time_keys", {}).items():
+                for device_id, key_data in device_keys.items():
+                    # Find the device
+                    dev = None
+                    for d in devices_needing_olm:
+                        if d.user_id == user_id and d.device_id == device_id:
+                            dev = d
+                            break
+                    if not dev:
+                        continue
+
+                    # Extract the one-time key
+                    for key_id, key_obj in key_data.items():
+                        if key_id.startswith("signed_curve25519:"):
+                            otk = key_obj.get("key", "") if isinstance(key_obj, dict) else key_obj
+                            if otk:
+                                self._crypto.create_olm_session(
+                                    dev.curve25519_key, otk
+                                )
+                            break
+
+        # Share the Megolm session key with each device
+        room_key_content = self._crypto.build_session_share_content(
+            room_id, session
+        )
+        to_device_messages: dict[str, dict[str, dict]] = {}
+
+        for dev in devices_to_share:
+            olm_session = self._crypto.get_olm_session(dev.curve25519_key)
+            if olm_session is None:
+                logger.warning(
+                    "No Olm session for %s:%s, skipping key share",
+                    dev.user_id, dev.device_id,
+                )
+                continue
+
+            try:
+                encrypted = self._crypto.encrypt_for_device(dev, room_key_content)
+                to_device_messages.setdefault(dev.user_id, {})[dev.device_id] = encrypted
+                self._crypto.mark_session_shared(room_id, dev.curve25519_key)
+            except Exception:
+                logger.exception(
+                    "Failed to encrypt session key for %s:%s",
+                    dev.user_id, dev.device_id,
+                )
+
+        if to_device_messages:
+            await self.api.send_to_device("m.room.encrypted", to_device_messages)
+            logger.info(
+                "Shared Megolm session for %s with %d devices",
+                room_id, sum(len(d) for d in to_device_messages.values()),
+            )
 
     # -- Lifecycle --
 
