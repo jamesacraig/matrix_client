@@ -146,6 +146,95 @@ class TestVodozemacOlmInterop:
         )
         assert session_a.decrypt(olm_reply) == "reply from bob"
 
+    def test_multiple_dh_ratchet_steps(self):
+        """Multi-step ratchet: Alice → Bob → Alice → Bob."""
+        alice = OurAccount()
+        bob_vz = vz.Account()
+        bob_vz.generate_one_time_keys(1)
+        bob_otk = list(bob_vz.one_time_keys.values())[0]
+        bob_vz.mark_keys_as_published()
+
+        session_a = alice.create_outbound_session(
+            bob_vz.curve25519_key.to_base64(), bob_otk.to_base64()
+        )
+
+        # Alice → Bob (pre-key, chain 0)
+        msg1 = session_a.encrypt("a1")
+        pre_key = vz.PreKeyMessage.from_base64(_b64encode(msg1.ciphertext))
+        alice_curve = vz.Curve25519PublicKey.from_base64(alice.curve25519_key)
+        session_b, pt = bob_vz.create_inbound_session(alice_curve, pre_key)
+        assert pt == b"a1"
+
+        # Bob → Alice (triggers DH ratchet on both sides, chain 1)
+        enc_b1 = session_b.encrypt(b"b1")
+        mt, raw = enc_b1.to_parts()
+        assert session_a.decrypt(OlmMessage(OlmMessageType(mt), bytes(raw))) == "b1"
+
+        # Alice → Bob again (chain 2)
+        msg3 = session_a.encrypt("a2")
+        vz_msg = vz.AnyOlmMessage.from_parts(1, msg3.ciphertext)
+        assert session_b.decrypt(vz_msg) == b"a2"
+
+        # Bob → Alice again (chain 3)
+        enc_b2 = session_b.encrypt(b"b2")
+        mt2, raw2 = enc_b2.to_parts()
+        assert session_a.decrypt(OlmMessage(OlmMessageType(mt2), bytes(raw2))) == "b2"
+
+        # Alice → Bob once more (chain 4)
+        msg5 = session_a.encrypt("a3")
+        vz_msg2 = vz.AnyOlmMessage.from_parts(1, msg5.ciphertext)
+        assert session_b.decrypt(vz_msg2) == b"a3"
+
+    def test_out_of_order_messages(self):
+        """Messages delivered out of order on the same chain."""
+        alice = OurAccount()
+        bob_vz = vz.Account()
+        bob_vz.generate_one_time_keys(1)
+        bob_otk = list(bob_vz.one_time_keys.values())[0]
+        bob_vz.mark_keys_as_published()
+
+        session_a = alice.create_outbound_session(
+            bob_vz.curve25519_key.to_base64(), bob_otk.to_base64()
+        )
+
+        # Alice sends 3 messages
+        msg1 = session_a.encrypt("first")
+        msg2 = session_a.encrypt("second")
+        msg3 = session_a.encrypt("third")
+
+        # Bob receives pre-key first (must), then out of order
+        pre_key = vz.PreKeyMessage.from_base64(_b64encode(msg1.ciphertext))
+        alice_curve = vz.Curve25519PublicKey.from_base64(alice.curve25519_key)
+        session_b, pt1 = bob_vz.create_inbound_session(alice_curve, pre_key)
+        assert pt1 == b"first"
+
+        # Receive third before second
+        vz_msg3 = vz.AnyOlmMessage.from_parts(1, msg3.ciphertext)
+        assert session_b.decrypt(vz_msg3) == b"third"
+
+        vz_msg2 = vz.AnyOlmMessage.from_parts(1, msg2.ciphertext)
+        assert session_b.decrypt(vz_msg2) == b"second"
+
+    def test_wrong_identity_key_rejected(self):
+        """Pre-key message with wrong identity key is rejected."""
+        alice = OurAccount()
+        wrong_alice = OurAccount()
+        bob_vz = vz.Account()
+        bob_vz.generate_one_time_keys(1)
+        bob_otk = list(bob_vz.one_time_keys.values())[0]
+        bob_vz.mark_keys_as_published()
+
+        session_a = alice.create_outbound_session(
+            bob_vz.curve25519_key.to_base64(), bob_otk.to_base64()
+        )
+        msg = session_a.encrypt("test")
+        pre_key = vz.PreKeyMessage.from_base64(_b64encode(msg.ciphertext))
+
+        # Try to create session claiming wrong identity
+        wrong_curve = vz.Curve25519PublicKey.from_base64(wrong_alice.curve25519_key)
+        with pytest.raises(Exception):
+            bob_vz.create_inbound_session(wrong_curve, pre_key)
+
 
 # ============================================================
 # Vodozemac Megolm interop
@@ -192,6 +281,69 @@ class TestVodozemacMegolmInterop:
             pt, idx = our_in.decrypt(ct.to_base64())
             assert pt == f"vz {i}"
             assert idx == i
+
+    def test_megolm_out_of_order(self):
+        """Megolm messages decrypted out of order across implementations."""
+        vz_out = vz.GroupSession()
+        our_in = OurInboundGroup(vz_out.session_key.to_base64())
+
+        ct0 = vz_out.encrypt(b"msg 0")
+        ct1 = vz_out.encrypt(b"msg 1")
+        ct2 = vz_out.encrypt(b"msg 2")
+
+        # Decrypt out of order: 2, 0, 1
+        pt2, idx2 = our_in.decrypt(ct2.to_base64())
+        assert pt2 == "msg 2" and idx2 == 2
+
+        pt0, idx0 = our_in.decrypt(ct0.to_base64())
+        assert pt0 == "msg 0" and idx0 == 0
+
+        pt1, idx1 = our_in.decrypt(ct1.to_base64())
+        assert pt1 == "msg 1" and idx1 == 1
+
+    def test_megolm_export_import_cross_impl(self):
+        """Export a Megolm session from vodozemac, import in ours."""
+        vz_out = vz.GroupSession()
+        # Get session key BEFORE encrypting
+        session_key = vz_out.session_key
+
+        ct0 = vz_out.encrypt(b"before export")
+        ct1 = vz_out.encrypt(b"after export")
+
+        # Create inbound from the original key, decrypt both to advance
+        vz_in = vz.InboundGroupSession(session_key)
+        vz_in.decrypt(ct0)
+        vz_in.decrypt(ct1)
+
+        # Export at index 1
+        exported = vz_in.export_at(1)
+        assert exported is not None
+        our_in = OurInboundGroup(exported.to_base64())
+        assert our_in.first_known_index == 1
+
+        # Can decrypt message at index 1
+        pt1, idx1 = our_in.decrypt(ct1.to_base64())
+        assert pt1 == "after export" and idx1 == 1
+
+        # Cannot decrypt message at index 0 (before export point)
+        with pytest.raises(ValueError, match="before first known"):
+            our_in.decrypt(ct0.to_base64())
+
+    def test_megolm_high_counter(self):
+        """Megolm with a high counter value (tests ratchet skip efficiency)."""
+        our_out = OurOutboundGroup()
+        session_key = our_out.session_key
+
+        # Encrypt many messages to advance the counter
+        for i in range(300):
+            our_out.encrypt(f"msg {i}")
+
+        ct = our_out.encrypt("message at 300")
+
+        # vodozemac should be able to decrypt (it needs to advance from 0)
+        vz_in = vz.InboundGroupSession(vz.SessionKey(session_key))
+        result = vz_in.decrypt(vz.MegolmMessage.from_base64(ct))
+        assert result.plaintext == b"message at 300"
 
 
 # ============================================================
@@ -256,6 +408,91 @@ class TestLibolmOlmInterop:
         )
         assert session_b.decrypt(olm_msg) == "hello from libolm"
 
+    def test_multiple_dh_ratchet_steps(self):
+        """Multi-step ratchet with libolm."""
+        alice = OurAccount()
+        bob_olm = olm.Account()
+        bob_olm.generate_one_time_keys(1)
+        bob_otk = list(bob_olm.one_time_keys["curve25519"].values())[0]
+        bob_olm.mark_keys_as_published()
+        bob_curve = bob_olm.identity_keys["curve25519"]
+
+        session_a = alice.create_outbound_session(bob_curve, bob_otk)
+
+        # Alice → Bob (pre-key)
+        msg1 = session_a.encrypt("a1")
+        ct_b64 = _b64encode(msg1.ciphertext)
+        olm_msg1 = olm.OlmPreKeyMessage(ct_b64)
+        session_b = olm.InboundSession(bob_olm, olm_msg1)
+        assert session_b.decrypt(olm_msg1) == "a1"
+
+        # Bob → Alice (triggers ratchet)
+        ct_b = session_b.encrypt("b1")
+        ct_bytes = _b64decode(ct_b.ciphertext)
+        assert session_a.decrypt(
+            OlmMessage(OlmMessageType(ct_b.message_type), ct_bytes)
+        ) == "b1"
+
+        # Alice → Bob again
+        msg3 = session_a.encrypt("a2")
+        olm_msg3 = olm.OlmMessage(
+            _b64encode(msg3.ciphertext)
+        ) if msg3.message_type == OlmMessageType.MESSAGE else olm.OlmPreKeyMessage(
+            _b64encode(msg3.ciphertext)
+        )
+        assert session_b.decrypt(olm_msg3) == "a2"
+
+        # Bob → Alice again
+        ct_b2 = session_b.encrypt("b2")
+        ct_bytes2 = _b64decode(ct_b2.ciphertext)
+        assert session_a.decrypt(
+            OlmMessage(OlmMessageType(ct_b2.message_type), ct_bytes2)
+        ) == "b2"
+
+    def test_out_of_order_messages(self):
+        """Out-of-order Olm messages with libolm.
+
+        Note: libolm sends all messages as pre-key (type 0) until a
+        response is received, so all messages from the outbound side
+        are pre-key messages with the same one-time key reference.
+        """
+        alice_olm = olm.Account()
+        bob = OurAccount()
+        bob.generate_one_time_keys(1)
+        bob_otk = list(bob.one_time_keys["curve25519"].values())[0]
+        bob.mark_keys_as_published()
+
+        session_a = olm.OutboundSession(
+            alice_olm, bob.curve25519_key, bob_otk
+        )
+
+        # Alice sends 3 messages (all pre-key until Bob responds)
+        ct1 = session_a.encrypt("first")
+        ct2 = session_a.encrypt("second")
+        ct3 = session_a.encrypt("third")
+
+        alice_curve = alice_olm.identity_keys["curve25519"]
+
+        # Bob receives first (pre-key, establishes session)
+        ct1_bytes = _b64decode(ct1.ciphertext)
+        session_b = bob.create_inbound_session(
+            ct1_bytes, their_identity_key=alice_curve
+        )
+        assert session_b.decrypt(
+            OlmMessage(OlmMessageType.PRE_KEY, ct1_bytes)
+        ) == "first"
+
+        # Receive third before second (both are pre-key type)
+        ct3_bytes = _b64decode(ct3.ciphertext)
+        assert session_b.decrypt(
+            OlmMessage(OlmMessageType(ct3.message_type), ct3_bytes)
+        ) == "third"
+
+        ct2_bytes = _b64decode(ct2.ciphertext)
+        assert session_b.decrypt(
+            OlmMessage(OlmMessageType(ct2.message_type), ct2_bytes)
+        ) == "second"
+
 
 # ============================================================
 # libolm Megolm interop
@@ -296,3 +533,57 @@ class TestLibolmMegolmInterop:
             pt, idx = our_in.decrypt(ct)
             assert pt == f"libolm {i}"
             assert idx == i
+
+    def test_megolm_out_of_order(self):
+        """Megolm messages decrypted out of order with libolm."""
+        libolm_out = olm.OutboundGroupSession()
+        our_in = OurInboundGroup(libolm_out.session_key)
+
+        ct0 = libolm_out.encrypt("msg 0")
+        ct1 = libolm_out.encrypt("msg 1")
+        ct2 = libolm_out.encrypt("msg 2")
+
+        # Decrypt out of order: 2, 0, 1
+        pt2, idx2 = our_in.decrypt(ct2)
+        assert pt2 == "msg 2" and idx2 == 2
+
+        pt0, idx0 = our_in.decrypt(ct0)
+        assert pt0 == "msg 0" and idx0 == 0
+
+        pt1, idx1 = our_in.decrypt(ct1)
+        assert pt1 == "msg 1" and idx1 == 1
+
+    def test_megolm_export_import_cross_impl(self):
+        """Export from libolm, import in ours."""
+        libolm_out = olm.OutboundGroupSession()
+        session_key = libolm_out.session_key  # capture before encrypting
+        ct0 = libolm_out.encrypt("before")
+        ct1 = libolm_out.encrypt("after")
+
+        libolm_in = olm.InboundGroupSession(session_key)
+        libolm_in.decrypt(ct0)
+        libolm_in.decrypt(ct1)
+        exported = libolm_in.export_session(1)
+
+        our_in = OurInboundGroup(exported)
+        assert our_in.first_known_index == 1
+
+        pt1, idx1 = our_in.decrypt(ct1)
+        assert pt1 == "after" and idx1 == 1
+
+        with pytest.raises(ValueError, match="before first known"):
+            our_in.decrypt(ct0)
+
+    def test_megolm_high_counter(self):
+        """Megolm with high counter value, libolm decrypts."""
+        our_out = OurOutboundGroup()
+        session_key = our_out.session_key
+
+        for i in range(300):
+            our_out.encrypt(f"msg {i}")
+
+        ct = our_out.encrypt("message at 300")
+
+        libolm_in = olm.InboundGroupSession(session_key)
+        pt, idx = libolm_in.decrypt(ct)
+        assert pt == "message at 300"

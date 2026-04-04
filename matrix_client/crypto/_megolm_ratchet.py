@@ -89,57 +89,51 @@ class MegolmRatchet:
         self._advance_to_efficient(target)
 
     def _advance_single(self) -> None:
-        """Advance by exactly one step."""
-        next_counter = self.counter + 1
-        # Find the highest-level part that triggers at this step
-        for i in range(4):
-            if i == 3 or next_counter & _PART_MASKS[i] == 0:
-                self.parts[i] = hmac_sha256(self.parts[i], _HASH_SEEDS[i])
-                for j in range(i + 1, 4):
-                    self.parts[j] = hmac_sha256(self.parts[i], _HASH_SEEDS[j])
+        """Advance by exactly one step, matching libolm's megolm_advance().
+
+        libolm increments counter first, then finds the highest-level
+        part h where (counter & mask) == 0, then rehashes R[h]..R[3]
+        from R[h]. HMAC(key=R[from], data=SEED[to]) per libolm source.
+        """
+        self.counter += 1
+        # Find h: the highest-level part that triggers
+        h = 0
+        mask = 0x00FFFFFF
+        while h < 3:
+            if not (self.counter & mask):
                 break
-        self.counter = next_counter
+            h += 1
+            mask >>= 8
+
+        # Rehash R[h]..R[3] from R[h], in descending order (libolm does this)
+        # to avoid overwriting R[h] before using it to derive R[h+1]..R[3]
+        for j in range(3, h - 1, -1):
+            self.parts[j] = hmac_sha256(self.parts[h], _HASH_SEEDS[j])
+
 
     def _advance_to_efficient(self, target: int) -> None:
         """Efficient skip-ahead using hierarchical reseeding.
 
-        For each part level (R0 through R3), we check if advancing that
-        part would bring us closer to the target without overshooting.
-        By working from the highest level down, we can skip large ranges
-        with a single HMAC at each level.
+        Uses the same rehash logic as _advance_single but skips aligned
+        blocks. HMAC(key=R[from], data=SEED[to]), descending order.
         """
         while self.counter < target:
-            # Find the highest-level part we can safely advance.
-            # Advancing part i jumps by the amount needed to reach
-            # the next boundary for that part.
             advanced = False
             for i in range(4):
-                # How many steps would advancing part i skip?
                 if i < 3:
                     step_size = 1 << _PART_BITS[i]
-                    # Where is the next boundary for part i?
-                    next_boundary = ((self.counter >> _PART_BITS[i]) + 1) << _PART_BITS[i]
-                    if next_boundary <= target:
-                        # We can advance to this boundary by stepping
-                        # through the levels below
-                        # But first check: are we aligned for this part?
-                        if self.counter & _PART_MASKS[i] == 0:
-                            # We're at a boundary for part i.
-                            # Advancing part i jumps by step_size.
-                            if self.counter + step_size <= target:
-                                self.parts[i] = hmac_sha256(
-                                    self.parts[i], _HASH_SEEDS[i]
-                                )
-                                for j in range(i + 1, 4):
-                                    self.parts[j] = hmac_sha256(
-                                        self.parts[i], _HASH_SEEDS[j]
-                                    )
-                                self.counter += step_size
-                                advanced = True
-                                break
+                    if (self.counter & _PART_MASKS[i] == 0
+                            and self.counter + step_size <= target):
+                        # Rehash R[i]..R[3] from R[i], descending
+                        for j in range(3, i - 1, -1):
+                            self.parts[j] = hmac_sha256(
+                                self.parts[i], _HASH_SEEDS[j]
+                            )
+                        self.counter += step_size
+                        advanced = True
+                        break
 
             if not advanced:
-                # No large skip possible — advance one step
                 self._advance_single()
 
     def export(self) -> tuple[list[bytes], int]:

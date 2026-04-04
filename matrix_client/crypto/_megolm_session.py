@@ -15,6 +15,8 @@ from matrix_client.crypto._olm_message import _encode_field, _decode_fields
 
 # Megolm session key version byte (matches libolm/vodozemac)
 _SESSION_KEY_VERSION = 2
+# Exported session key version byte (no signature)
+_EXPORT_KEY_VERSION = 1
 
 # Megolm message version byte
 _MESSAGE_VERSION = 3
@@ -102,25 +104,28 @@ class InboundGroupSession:
         raw = _b64decode(session_key)
 
         # Parse version byte
-        # Format: version(1) + counter(4) + ratchet(128) + ed25519(32) + sig(64) = 229 bytes
-        expected = 1 + 4 + 128 + 32 + 64
-        if len(raw) < expected:
-            raise ValueError(f"Invalid session key: expected {expected} bytes, got {len(raw)}")
+        version = raw[0] if raw else 0
 
-        version = raw[0]
-        if version != _SESSION_KEY_VERSION:
-            raise ValueError(f"Unsupported session key version: {version}")
-
-        counter = int.from_bytes(raw[1:5], "big")
-        parts = [raw[5 + i * 32 : 5 + (i + 1) * 32] for i in range(4)]
-        signing_pub = raw[133:165]
-        signature = raw[165:229]
-
-        # Verify signature (exported keys use zero signature)
-        payload = raw[:165]
-        if signature != b"\x00" * 64:
+        if version == _SESSION_KEY_VERSION:
+            # Full key: version(1) + counter(4) + ratchet(128) + ed25519(32) + sig(64) = 229
+            if len(raw) < 229:
+                raise ValueError(f"Invalid session key: expected 229 bytes, got {len(raw)}")
+            counter = int.from_bytes(raw[1:5], "big")
+            parts = [raw[5 + i * 32 : 5 + (i + 1) * 32] for i in range(4)]
+            signing_pub = raw[133:165]
+            signature = raw[165:229]
+            payload = raw[:165]
             if not Ed25519Keypair.verify(signing_pub, signature, payload):
                 raise ValueError("Invalid session key signature")
+        elif version == _EXPORT_KEY_VERSION:
+            # Exported key: version(1) + counter(4) + ratchet(128) + ed25519(32) = 165
+            if len(raw) < 165:
+                raise ValueError(f"Invalid exported key: expected 165 bytes, got {len(raw)}")
+            counter = int.from_bytes(raw[1:5], "big")
+            parts = [raw[5 + i * 32 : 5 + (i + 1) * 32] for i in range(4)]
+            signing_pub = raw[133:165]
+        else:
+            raise ValueError(f"Unsupported session key version: {version}")
 
         self._initial_ratchet = MegolmRatchet.from_parts(parts, counter)
         self._ratchet = self._initial_ratchet.copy()
@@ -213,11 +218,9 @@ class InboundGroupSession:
             )
         ratchet = self._initial_ratchet.copy()
         ratchet.advance_to(index)
-        payload = bytes([_SESSION_KEY_VERSION])
+        # Exported keys use version 1 (no signature), matching libolm/vodozemac
+        payload = bytes([_EXPORT_KEY_VERSION])
         payload += index.to_bytes(4, "big")
         payload += b"".join(ratchet.parts)
         payload += self._signing_public_key
-        # We can't sign exports (we don't have the private key)
-        # Use zero signature — consumers should verify via session_id
-        payload += b"\x00" * 64
         return _b64encode(payload)
