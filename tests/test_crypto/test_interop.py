@@ -82,6 +82,11 @@ class TestVodozemacOlmInterop:
         session_b, plaintext = bob_vz.create_inbound_session(alice_curve, pre_key)
         assert plaintext == b"hello from our impl"
 
+        # H8: Verify session IDs match cross-implementation
+        our_sid = session_a.session_id
+        vz_sid = str(pre_key.session_id())
+        assert our_sid == vz_sid, f"Session ID mismatch: ours={our_sid}, vz={vz_sid}"
+
     def test_vodozemac_to_ours(self):
         """Vodozemac Account encrypts, our Account decrypts."""
         alice_vz = vz.Account()

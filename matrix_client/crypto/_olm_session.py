@@ -101,8 +101,11 @@ class Session:
         # is used directly as the sending chain key.
         our_ratchet_key = Curve25519Keypair.generate()
 
-        # Compute stable session ID from the initial root key
-        sid = _b64encode(hashlib.sha256(root_key).digest())
+        # H8: Session ID = SHA-256(alice_identity || alice_base || bob_otk)
+        # Matches libolm/vodozemac convention
+        sid = _b64encode(hashlib.sha256(
+            our_identity_key.public_key + base_key.public_key + their_one_time_key
+        ).digest())
 
         ratchet = RatchetState(
             root_key=root_key,
@@ -148,8 +151,12 @@ class Session:
         root_key = derived[:32]
         chain_key = derived[32:64]
 
-        # Compute stable session ID (same as sender)
-        sid = _b64encode(hashlib.sha256(root_key).digest())
+        # H8: Session ID = SHA-256(alice_identity || alice_base || bob_otk)
+        # their_identity_key = alice's identity, their_base_key = alice's base
+        # our_one_time_key = bob's OTK
+        sid = _b64encode(hashlib.sha256(
+            their_identity_key + their_base_key + our_one_time_key.public_key
+        ).digest())
 
         # Extract the sender's ratchet key T_0 from the inner message
         _, _, _, inner_message = decode_pre_key_message(pre_key_message)

@@ -54,8 +54,10 @@ class RatchetState:
     our_ratchet_key: Curve25519Keypair | None = None
     # Skipped message keys: {(ratchet_public_key, index): message_key}
     skipped_keys: dict[tuple[bytes, int], bytes] = field(default_factory=dict)
-    # Max number of skipped keys to store
+    # Max keys to skip in a single chain advancement
     max_skip: int = 100
+    # H6: Max total skipped keys across all chains
+    max_total_skipped: int = 1000
 
     def snapshot(self) -> _RatchetSnapshot:
         """Take a snapshot for rollback on MAC failure (N1 fix)."""
@@ -155,6 +157,11 @@ def skip_message_keys(
         message_key, chain.chain_key = advance_chain(chain.chain_key)
         state.skipped_keys[(chain.ratchet_key, chain.index)] = message_key
         chain.index += 1
+
+    # H6: Prune oldest skipped keys if total exceeds cap
+    while len(state.skipped_keys) > state.max_total_skipped:
+        oldest = next(iter(state.skipped_keys))
+        del state.skipped_keys[oldest]
 
 
 def encrypt_message(state: RatchetState, plaintext: bytes) -> tuple[bytes, int]:

@@ -254,8 +254,13 @@ class MatrixClient:
                 state_key=event.state_key,
                 unsigned={**event.unsigned, "encrypted": True},
             )
+        except ValueError:
+            # Expected: no session available, MAC failure, etc.
+            logger.debug("Cannot decrypt event %s (no session or bad message)", event.event_id)
+            return event
         except Exception:
-            logger.debug("Failed to decrypt event %s", event.event_id, exc_info=True)
+            # H7: Unexpected errors logged at warning to surface real bugs
+            logger.warning("Unexpected error decrypting event %s", event.event_id, exc_info=True)
             return event
 
     async def _process_to_device(self, events: list[dict]) -> None:
