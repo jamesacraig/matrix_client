@@ -1,0 +1,184 @@
+"""Olm Double Ratchet implementation.
+
+Implements the symmetric-key ratchet and DH ratchet as specified in the
+Olm protocol. The ratchet produces message keys used for AES-256-CBC +
+HMAC-SHA-256 encryption.
+
+Key hierarchy:
+  Root Key --[DH ratchet]--> new Root Key + Chain Key
+  Chain Key --[chain ratchet]--> new Chain Key + Message Key
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from matrix_client.crypto._cipher import hkdf_derive, hmac_sha256
+from matrix_client.crypto._keys import Curve25519Keypair
+
+
+# HKDF info strings from the Olm spec
+_RATCHET_INFO = b"OLM_RATCHET"
+
+# Chain key derivation constants (from the Olm spec)
+# Chain key advancement: HMAC-SHA-256(chain_key, "\x02")
+# Message key derivation: HMAC-SHA-256(chain_key, "\x01")
+_CHAIN_MESSAGE_SEED = b"\x01"
+_CHAIN_ADVANCE_SEED = b"\x02"
+
+
+@dataclass
+class ChainState:
+    """One side of the ratchet (sender or receiver chain)."""
+
+    ratchet_key: bytes  # Curve25519 public key for this chain
+    chain_key: bytes  # Current chain key (32 bytes)
+    index: int = 0  # Message counter
+
+
+@dataclass
+class RatchetState:
+    """Full Double Ratchet state."""
+
+    root_key: bytes  # 32-byte root key
+    sending_chain: ChainState | None = None
+    receiving_chain: ChainState | None = None
+    # Our current DH ratchet keypair
+    our_ratchet_key: Curve25519Keypair | None = None
+    # Skipped message keys: {(ratchet_public_key, index): message_key}
+    skipped_keys: dict[tuple[bytes, int], bytes] = field(default_factory=dict)
+    # Max number of skipped keys to store
+    max_skip: int = 100
+
+
+def advance_chain(chain_key: bytes) -> tuple[bytes, bytes]:
+    """Advance the chain, returning (message_key, next_chain_key)."""
+    message_key = hmac_sha256(chain_key, _CHAIN_MESSAGE_SEED)
+    next_chain_key = hmac_sha256(chain_key, _CHAIN_ADVANCE_SEED)
+    return message_key, next_chain_key
+
+
+def advance_root(root_key: bytes, dh_output: bytes) -> tuple[bytes, bytes]:
+    """Perform a DH ratchet step, returning (new_root_key, new_chain_key).
+
+    Uses HKDF-SHA-256 with the current root key as salt and the DH shared
+    secret as input key material. Derives 64 bytes: first 32 are the new
+    root key, last 32 are the new chain key.
+    """
+    derived = hkdf_derive(
+        input_key=dh_output,
+        info=_RATCHET_INFO,
+        length=64,
+        salt=root_key,
+    )
+    new_root_key = derived[:32]
+    new_chain_key = derived[32:64]
+    return new_root_key, new_chain_key
+
+
+def perform_dh_ratchet(
+    state: RatchetState,
+    their_ratchet_key: bytes,
+) -> None:
+    """Perform a full DH ratchet step (receive then send).
+
+    Called when we receive a message with a new ratchet key from the
+    other party. Updates the receiving chain, generates a new DH key,
+    and updates the sending chain.
+    """
+    # Step 1: Update receiving chain
+    dh_output = state.our_ratchet_key.diffie_hellman(their_ratchet_key)
+    state.root_key, new_chain_key = advance_root(state.root_key, dh_output)
+    state.receiving_chain = ChainState(
+        ratchet_key=their_ratchet_key,
+        chain_key=new_chain_key,
+    )
+
+    # Step 2: Generate new DH key and update sending chain
+    state.our_ratchet_key = Curve25519Keypair.generate()
+    dh_output = state.our_ratchet_key.diffie_hellman(their_ratchet_key)
+    state.root_key, new_chain_key = advance_root(state.root_key, dh_output)
+    state.sending_chain = ChainState(
+        ratchet_key=state.our_ratchet_key.public_key,
+        chain_key=new_chain_key,
+    )
+
+
+def skip_message_keys(
+    state: RatchetState,
+    chain: ChainState,
+    until_index: int,
+) -> None:
+    """Store skipped message keys for out-of-order decryption."""
+    if until_index - chain.index > state.max_skip:
+        raise ValueError(
+            f"Too many skipped messages: {until_index - chain.index} "
+            f"(max {state.max_skip})"
+        )
+    while chain.index < until_index:
+        message_key, chain.chain_key = advance_chain(chain.chain_key)
+        state.skipped_keys[(chain.ratchet_key, chain.index)] = message_key
+        chain.index += 1
+
+
+def encrypt_message(state: RatchetState, plaintext: bytes) -> tuple[bytes, int]:
+    """Encrypt using the sending chain.
+
+    Returns (message_key, chain_index) — the caller handles
+    the actual AES encryption and message formatting.
+    """
+    if state.sending_chain is None:
+        raise RuntimeError("No sending chain established")
+    message_key, state.sending_chain.chain_key = advance_chain(
+        state.sending_chain.chain_key
+    )
+    index = state.sending_chain.index
+    state.sending_chain.index += 1
+    return message_key, index
+
+
+def decrypt_message(
+    state: RatchetState,
+    their_ratchet_key: bytes,
+    chain_index: int,
+) -> bytes:
+    """Get the message key for decryption.
+
+    Handles DH ratchet advancement if the ratchet key is new,
+    and skipped message keys for out-of-order messages.
+    """
+    # Check skipped keys first
+    skipped_key = state.skipped_keys.pop(
+        (their_ratchet_key, chain_index), None
+    )
+    if skipped_key is not None:
+        return skipped_key
+
+    # Check if this is a new ratchet key
+    if (
+        state.receiving_chain is None
+        or state.receiving_chain.ratchet_key != their_ratchet_key
+    ):
+        # Need to perform DH ratchet
+        if state.receiving_chain is not None:
+            # Skip any remaining keys on the old chain
+            # (we don't know how many, so we don't skip here;
+            #  the old chain's keys are lost)
+            pass
+        perform_dh_ratchet(state, their_ratchet_key)
+
+    # Skip ahead on the current receiving chain if needed
+    if chain_index < state.receiving_chain.index:
+        raise ValueError(
+            f"Message index {chain_index} already decrypted "
+            f"(current: {state.receiving_chain.index})"
+        )
+
+    skip_message_keys(state, state.receiving_chain, chain_index)
+
+    # Now advance one more to get the message key
+    message_key, state.receiving_chain.chain_key = advance_chain(
+        state.receiving_chain.chain_key
+    )
+    state.receiving_chain.index += 1
+    return message_key

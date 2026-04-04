@@ -12,6 +12,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+crypto = [
+    "cryptography>=42.0",
+]
 tui = [
     "textual>=1.0",
 ]
