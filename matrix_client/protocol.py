@@ -292,6 +292,25 @@ class MatrixAPI:
 
     # -- E2EE: Cross-signing --
 
+    # -- Message pagination --
+
+    async def get_messages(
+        self,
+        room_id: str,
+        from_token: str,
+        direction: str = "b",
+        limit: int = 50,
+    ) -> dict:
+        """Fetch messages from a room (pagination).
+
+        direction: "b" for backwards (older), "f" for forwards (newer)
+        Returns {"chunk": [...events...], "start": "...", "end": "..."}
+        """
+        params = {"from": from_token, "dir": direction, "limit": str(limit)}
+        return await self._request(
+            "GET", f"/rooms/{room_id}/messages", params=params
+        )
+
     # -- Account data --
 
     async def get_account_data(self, user_id: str, event_type: str) -> dict:

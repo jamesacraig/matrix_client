@@ -119,6 +119,8 @@ class MainScreen(Screen):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._current_room_id: str = STATUS_ROOM_ID
+        # Pagination: {room_id: prev_batch token}
+        self._prev_batch: dict[str, str] = {}
 
     def compose(self) -> ComposeResult:
         yield RoomList(id="room-list")
@@ -212,8 +214,13 @@ class MainScreen(Screen):
     async def on_new_matrix_message(self, message: NewMatrixMessage) -> None:
         event = message.event
         if event.room_id == self._current_room_id:
-            timeline = self.query_one("#timeline", MessageTimeline)
-            timeline.append_message(event)
+            # Re-render the full timeline from the store. This handles:
+            # - Normal new messages (appended at the end)
+            # - Re-decrypted messages (replacing "Unable to decrypt" placeholders)
+            room = await self.app.matrix.get_room(self._current_room_id)
+            if room:
+                timeline = self.query_one("#timeline", MessageTimeline)
+                timeline.load_timeline(room.timeline)
 
     async def on_room_state_changed(self, message: RoomStateChanged) -> None:
         await self._refresh_room_list()
@@ -273,6 +280,7 @@ class MainScreen(Screen):
             "cancel": self._cmd_cancel,
             "trust": self._cmd_trust,
             "recover": self._cmd_recover,
+            "more": self._cmd_more,
             "help": self._cmd_help,
         }
 
@@ -496,6 +504,70 @@ class MainScreen(Screen):
             lines.append(f"  {dev_id}: [{status}] {fp[:23]}...")
         self._system("\n".join(lines))
 
+    async def _cmd_more(self, arg: str) -> None:
+        """Load older messages from the server."""
+        if self._current_room_id == STATUS_ROOM_ID:
+            self._system("Select a room first.")
+            return
+
+        room_id = self._current_room_id
+        client = self.app.matrix
+
+        # Get the pagination token
+        prev_batch = self._prev_batch.get(room_id)
+        if not prev_batch:
+            # Try to get it from the room's sync data
+            room = await client.get_room(room_id)
+            if not room:
+                self._system("Room not found.")
+                return
+            # Use the sync token as a starting point for backwards pagination
+            prev_batch = await client.store.get_sync_token()
+            if not prev_batch:
+                self._system("No pagination token available.")
+                return
+
+        count = int(arg) if arg and arg.isdigit() else 50
+        self._system(f"Loading {count} older messages...")
+
+        try:
+            from matrix_client.models import Event as EventModel
+            resp = await client.api.get_messages(
+                room_id, from_token=prev_batch, direction="b", limit=count
+            )
+            events = resp.get("chunk", [])
+            end_token = resp.get("end", "")
+
+            if not events:
+                self._system("No older messages.")
+                return
+
+            # Store the pagination token for next /more
+            if end_token:
+                self._prev_batch[room_id] = end_token
+
+            # Process events: decrypt and prepend to store
+            from matrix_client.store import MemoryStore
+            new_events = []
+            for ev_data in reversed(events):  # reversed: oldest first
+                ev = EventModel.from_dict(ev_data, room_id)
+                ev = client._try_decrypt(ev)
+                new_events.append(ev)
+                if isinstance(client.store, MemoryStore):
+                    room = await client.get_room(room_id)
+                    if room:
+                        room.timeline.insert(0, ev)
+
+            # Re-render timeline
+            room = await client.get_room(room_id)
+            if room:
+                timeline = self.query_one("#timeline", MessageTimeline)
+                timeline.load_timeline(room.timeline)
+
+            self._system(f"Loaded {len(events)} older messages.")
+        except Exception as e:
+            self._system(f"Failed to load messages: {e}")
+
     async def _cmd_recover(self, arg: str) -> None:
         """Recover Megolm sessions from server-side key backup."""
         if not arg:
@@ -556,6 +628,7 @@ class MainScreen(Screen):
             "  /cancel [txn]     — Cancel verification\n"
             "  /trust [user]     — Show device trust state\n"
             "  /recover <key>    — Recover sessions from key backup\n"
+            "  /more [count]     — Load older messages (default 50)\n"
             "  /quit             — Quit the client\n"
             "  /help             — Show this help\n"
             "\n"
