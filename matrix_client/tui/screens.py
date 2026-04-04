@@ -116,6 +116,23 @@ class MainScreen(Screen):
     }
     """
 
+    BINDINGS = [
+        ("pageup", "scroll_up", "Page Up"),
+        ("pagedown", "scroll_down", "Page Down"),
+        ("escape", "focus_input", "Focus Input"),
+    ]
+
+    def action_scroll_up(self) -> None:
+        timeline = self.query_one("#timeline", MessageTimeline)
+        timeline.scroll_page_up(animate=False)
+
+    def action_scroll_down(self) -> None:
+        timeline = self.query_one("#timeline", MessageTimeline)
+        timeline.scroll_page_down(animate=False)
+
+    def action_focus_input(self) -> None:
+        self.query_one("#msg-input", MessageInput).focus()
+
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._current_room_id: str = STATUS_ROOM_ID
