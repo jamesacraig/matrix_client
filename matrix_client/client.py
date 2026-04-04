@@ -44,6 +44,10 @@ class MatrixClient:
         self._enable_e2ee = enable_e2ee
         self._crypto = None  # CryptoManager, created after login if enabled
         self._crypto_password: str | None = None  # For state persistence
+        # Pending undecryptable events: {session_id: [Event, ...]}
+        self._pending_decrypt: dict[str, list[Event]] = {}
+        # Session IDs we've already requested keys for
+        self._requested_keys: set[str] = set()
 
     @property
     def user_id(self) -> str | None:
@@ -258,6 +262,53 @@ class MatrixClient:
             logger.warning("Failed to restore crypto state", exc_info=True)
             return None
 
+    async def _request_room_key(self, event: Event) -> None:
+        """Send m.room_key_request to our own devices for a missing session."""
+        if not self._crypto or not self._user_id:
+            return
+        session_id = event.content.get("session_id", "")
+        sender_key = event.content.get("sender_key", "")
+        algorithm = event.content.get("algorithm", "")
+        room_id = event.room_id
+
+        if not session_id or not algorithm:
+            return
+
+        request_content = {
+            "action": "request",
+            "body": {
+                "algorithm": algorithm,
+                "room_id": room_id,
+                "sender_key": sender_key,
+                "session_id": session_id,
+            },
+            "request_id": f"req_{session_id[:16]}",
+            "requesting_device_id": self._device_id,
+        }
+
+        # Send to all our own devices (they might have the key)
+        try:
+            devices = self._crypto.get_devices_for_user(self._user_id)
+            if not devices:
+                # Query our own devices first
+                resp = await self.api.query_keys([self._user_id])
+                self._crypto.update_device_cache(resp)
+                devices = self._crypto.get_devices_for_user(self._user_id)
+
+            messages: dict[str, dict[str, dict]] = {}
+            for dev_id in devices:
+                if dev_id != self._device_id:
+                    messages.setdefault(self._user_id, {})[dev_id] = request_content
+
+            if messages:
+                await self.api.send_to_device("m.room_key_request", messages)
+                logger.info(
+                    "Sent key request for session %s to %d devices",
+                    session_id[:20], len(messages.get(self._user_id, {})),
+                )
+        except Exception:
+            logger.warning("Failed to send key request", exc_info=True)
+
     async def _save_crypto_state(self) -> None:
         """Save crypto state to disk."""
         if not self._crypto or not self._crypto_password:
@@ -326,6 +377,15 @@ class MatrixClient:
             )
         except ValueError as e:
             logger.info("Cannot decrypt event %s: %s", event.event_id, e)
+            # Queue key request for missing sessions
+            session_id = event.content.get("session_id", "")
+            if session_id and session_id not in self._requested_keys:
+                self._pending_decrypt.setdefault(session_id, []).append(event)
+                self._requested_keys.add(session_id)
+                # Fire-and-forget key request (don't block sync)
+                asyncio.create_task(
+                    self._request_room_key(event), name="key-request"
+                )
             return event
         except Exception:
             # H7: Unexpected errors logged at warning to surface real bugs
@@ -406,11 +466,46 @@ class MatrixClient:
                         session_id[:20] if session_id else "?", room_id,
                     )
                     await self._save_crypto_state()
+                    # Retry any pending events for this session
+                    await self._retry_pending(session_id)
                 else:
                     logger.warning(
                         "Dropping m.room_key: room=%s session_key=%s sender_key=%s",
                         bool(room_id), bool(session_key), bool(authenticated_sender_key),
                     )
+
+            elif etype == "m.forwarded_room_key":
+                room_id = content.get("room_id", "")
+                session_key = content.get("session_key", "")
+                session_id = content.get("session_id", "")
+                if room_id and session_key:
+                    # Forwarded keys use the sender_key from the content
+                    # (the original session creator's key)
+                    fwd_sender_key = content.get("sender_key", "")
+                    self._crypto.add_inbound_group_session(
+                        room_id, session_key, fwd_sender_key
+                    )
+                    logger.info(
+                        "Received forwarded room key %s for %s",
+                        session_id[:20] if session_id else "?", room_id,
+                    )
+                    await self._save_crypto_state()
+                    await self._retry_pending(session_id)
+
+    async def _retry_pending(self, session_id: str) -> None:
+        """Retry decrypting pending events after receiving a session key."""
+        pending = self._pending_decrypt.pop(session_id, [])
+        if not pending:
+            return
+        logger.info("Retrying %d pending events for session %s", len(pending), session_id[:20])
+        for event in pending:
+            decrypted = self._try_decrypt(event)
+            if decrypted.type != "m.room.encrypted":
+                # Successfully decrypted — emit to UI
+                self.events.emit(decrypted)
+                # Update store
+                if isinstance(self.store, MemoryStore):
+                    await self.store.append_timeline(event.room_id, decrypted)
 
     async def _replenish_otks(self, counts: dict[str, int]) -> None:
         """N7: Upload more one-time keys if the server is running low."""

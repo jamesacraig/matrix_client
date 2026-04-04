@@ -106,6 +106,11 @@ class TestCanonicalJSON:
 
 
 class TestClientE2EE:
+    @pytest.fixture(autouse=True)
+    def _no_state_dir(self, tmp_path, monkeypatch):
+        """Prevent tests from finding/creating real state files."""
+        monkeypatch.setenv("MATRIX_STATE_DIR", str(tmp_path / "state"))
+
     @pytest.fixture
     def mock_api(self):
         api = AsyncMock()
