@@ -292,6 +292,28 @@ class MatrixAPI:
 
     # -- E2EE: Cross-signing --
 
+    # -- Account data --
+
+    async def get_account_data(self, user_id: str, event_type: str) -> dict:
+        """Get account data for a user."""
+        return await self._request(
+            "GET", f"/user/{user_id}/account_data/{event_type}"
+        )
+
+    # -- Key backup --
+
+    async def get_backup_version(self) -> dict:
+        """Get the current key backup version."""
+        return await self._request("GET", "/room_keys/version")
+
+    async def get_backup_keys(self, version: str) -> dict:
+        """Download all backed-up session keys."""
+        return await self._request(
+            "GET", "/room_keys/keys", params={"version": version}
+        )
+
+    # -- E2EE: Cross-signing --
+
     async def upload_signing_keys(
         self,
         keys: dict,

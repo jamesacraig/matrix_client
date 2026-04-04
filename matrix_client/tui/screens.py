@@ -272,6 +272,7 @@ class MainScreen(Screen):
             "confirm": self._cmd_confirm,
             "cancel": self._cmd_cancel,
             "trust": self._cmd_trust,
+            "recover": self._cmd_recover,
             "help": self._cmd_help,
         }
 
@@ -495,6 +496,22 @@ class MainScreen(Screen):
             lines.append(f"  {dev_id}: [{status}] {fp[:23]}...")
         self._system("\n".join(lines))
 
+    async def _cmd_recover(self, arg: str) -> None:
+        """Recover Megolm sessions from server-side key backup."""
+        if not arg:
+            self._system("Usage: /recover <recovery_key>")
+            self._system("The recovery key is the base58 string from Element/Cinny settings.")
+            return
+        self._system("Recovering sessions from backup...")
+        try:
+            from matrix_client.crypto.key_backup import recover_from_backup
+            count = await recover_from_backup(self.app.matrix, arg)
+            self._system(f"Recovered {count} session(s) from backup.")
+            if count > 0:
+                self._system("Historical messages should now be decryptable.")
+        except Exception as e:
+            self._system(f"Recovery failed: {e}")
+
     async def _cmd_nick(self, arg: str) -> None:
         if not arg:
             self._system("Usage: /nick <display_name>")
@@ -538,6 +555,7 @@ class MainScreen(Screen):
             "  /confirm [txn]    — Confirm emoji match\n"
             "  /cancel [txn]     — Cancel verification\n"
             "  /trust [user]     — Show device trust state\n"
+            "  /recover <key>    — Recover sessions from key backup\n"
             "  /quit             — Quit the client\n"
             "  /help             — Show this help\n"
             "\n"
