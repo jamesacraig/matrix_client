@@ -54,6 +54,9 @@ class MatrixClient:
         self._verifications: dict[str, object] = {}
         # Callback for verification events (set by TUI)
         self.on_verification_event: Callable | None = None
+        # Key backup: cached version and public key
+        self._backup_version: str | None = None
+        self._backup_public_key: bytes | None = None
 
     @property
     def user_id(self) -> str | None:
@@ -487,6 +490,10 @@ class MatrixClient:
                         session_id[:20] if session_id else "?", room_id,
                     )
                     await self._save_crypto_state()
+                    # Upload to backup
+                    await self._upload_session_to_backup(
+                        room_id, session_id, session_key, authenticated_sender_key
+                    )
                     # Retry any pending events for this session
                     await self._retry_pending(session_id)
                 else:
@@ -615,6 +622,12 @@ class MatrixClient:
         ]
         devices = self._crypto.get_all_devices_for_room_members(member_ids)
         session = self._crypto.get_or_create_outbound_session(room_id)
+
+        # Upload our outbound session to backup
+        await self._upload_session_to_backup(
+            room_id, session.session_id,
+            session.session_key, self._crypto.account.curve25519_key,
+        )
 
         # Find devices that need the session key
         devices_to_share: list = []
@@ -745,6 +758,41 @@ class MatrixClient:
             )
 
     # -- Lifecycle --
+
+    # -- Key backup upload --
+
+    async def _ensure_backup_info(self) -> bool:
+        """Fetch and cache backup version + public key. Returns True if available."""
+        if self._backup_version and self._backup_public_key:
+            return True
+        try:
+            version_info = await self.api.get_backup_version()
+            self._backup_version = version_info.get("version")
+            auth_data = version_info.get("auth_data", {})
+            pub_key_b64 = auth_data.get("public_key", "")
+            if pub_key_b64 and self._backup_version:
+                from matrix_client.crypto._keys import _b64decode
+                self._backup_public_key = _b64decode(pub_key_b64)
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _upload_session_to_backup(
+        self, room_id: str, session_id: str, session_key: str, sender_key: str
+    ) -> None:
+        """Upload a Megolm session to server-side key backup."""
+        if not await self._ensure_backup_info():
+            return
+        try:
+            from matrix_client.crypto.key_backup import upload_session_to_backup
+            await upload_session_to_backup(
+                self, room_id, session_id, session_key, sender_key,
+                self._backup_public_key, self._backup_version,
+            )
+            logger.debug("Uploaded session %s to backup", session_id[:20])
+        except Exception:
+            logger.debug("Failed to upload session to backup", exc_info=True)
 
     # -- Verification --
 

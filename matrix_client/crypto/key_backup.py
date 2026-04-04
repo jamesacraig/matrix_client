@@ -13,6 +13,7 @@ import logging
 
 from matrix_client.crypto._cipher import (
     aes_cbc_decrypt,
+    aes_cbc_encrypt,
     hkdf_derive,
     hmac_sha256,
     hmac_sha256_verify,
@@ -142,6 +143,75 @@ def decrypt_backup_session(
     # Decrypt
     plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)
     return json.loads(plaintext)
+
+
+def encrypt_backup_session(
+    backup_public_key: bytes,
+    session_data: dict,
+) -> dict:
+    """Encrypt a session for upload to key backup.
+
+    backup_public_key: 32-byte Curve25519 public key from backup version auth_data
+    session_data: {"algorithm", "sender_key", "session_key", "session_id", ...}
+
+    Returns {"ephemeral": "...", "ciphertext": "...", "mac": "..."} for upload.
+    """
+    # Generate ephemeral key
+    ephemeral = Curve25519Keypair.generate()
+
+    # ECDH with backup public key
+    shared_secret = ephemeral.diffie_hellman(backup_public_key)
+
+    # HKDF to derive AES key (32) + MAC key (32) + IV (16) = 80 bytes
+    derived = hkdf_derive(shared_secret, info=b"", length=80, salt=b"\x00" * 32)
+    aes_key = derived[:32]
+    hmac_key = derived[32:64]
+    iv = derived[64:80]
+
+    # Encrypt the session data JSON
+    plaintext = json.dumps(session_data).encode("utf-8")
+    ciphertext = aes_cbc_encrypt(aes_key, iv, plaintext)
+
+    # MAC (8-byte truncated)
+    mac = hmac_sha256(hmac_key, ciphertext)[:8]
+
+    return {
+        "ephemeral": _b64encode(ephemeral.public_key),
+        "ciphertext": _b64encode(ciphertext),
+        "mac": _b64encode(mac),
+    }
+
+
+async def upload_session_to_backup(
+    client,
+    room_id: str,
+    session_id: str,
+    session_key: str,
+    sender_key: str,
+    backup_public_key: bytes,
+    backup_version: str,
+) -> None:
+    """Encrypt and upload a single Megolm session to the server backup."""
+    session_data = {
+        "algorithm": "m.megolm.v1.aes-sha2",
+        "sender_key": sender_key,
+        "session_key": session_key,
+        "session_id": session_id,
+    }
+
+    encrypted = encrypt_backup_session(backup_public_key, session_data)
+
+    await client.api._request(
+        "PUT",
+        f"/room_keys/keys/{room_id}/{session_id}",
+        params={"version": backup_version},
+        json={
+            "first_message_index": 0,
+            "forwarded_count": 0,
+            "is_verified": False,
+            "session_data": encrypted,
+        },
+    )
 
 
 async def recover_from_backup(client, recovery_key_str: str) -> int:
