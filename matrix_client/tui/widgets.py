@@ -53,9 +53,12 @@ class RoomList(ListView):
             rooms.items(), key=lambda r: (r[1].name or r[0]).lower()
         ):
             display_name = room.name or room_id
+            # Show lock indicator for encrypted rooms
+            is_encrypted = ("m.room.encryption", "") in room.state
+            prefix = "[#50fa7b]* [/]" if is_encrypted else "  "
             self._room_ids.append(room_id)
             self.append(ListItem(
-                Label(display_name),
+                Label(f"{prefix}{display_name}", markup=True),
                 id=f"room-g{gen}-{len(self._room_ids) - 1}",
             ))
 
@@ -98,11 +101,20 @@ class MessageTimeline(VerticalScroll):
 
     def append_message(self, event: Event) -> None:
         """Append a message event to the timeline."""
+        # Handle undecryptable encrypted events
+        if event.type == "m.room.encrypted":
+            self.append_system("Unable to decrypt message")
+            return
+
         sender = _short_sender(event.sender)
         time_str = _format_time(event.origin_server_ts)
         body = event.body or event.content.get("msgtype", "[no body]")
 
-        line = f"[bold]{sender}[/bold]  [dim]{time_str}[/dim]  {_escape_markup(body)}"
+        # Show encryption badge for decrypted messages
+        encrypted = event.unsigned.get("encrypted", False)
+        badge = "[#50fa7b]*[/] " if encrypted else ""
+
+        line = f"{badge}[bold]{sender}[/bold]  [dim]{time_str}[/dim]  {_escape_markup(body)}"
         static = Static(line, classes="message", markup=True)
         self.mount(static)
         self.scroll_end(animate=False)
@@ -118,7 +130,7 @@ class MessageTimeline(VerticalScroll):
         """Load a batch of timeline events (e.g. when switching rooms)."""
         self.clear_messages()
         for ev in events:
-            if ev.type == "m.room.message":
+            if ev.type in ("m.room.message", "m.room.encrypted"):
                 self.append_message(ev)
 
 
@@ -138,7 +150,11 @@ class RoomHeader(Static):
         if room:
             name = room.name or room.room_id
             topic = room.topic or ""
-            self.update(f"[bold]{_escape_markup(name)}[/bold]  {_escape_markup(topic)}")
+            is_encrypted = ("m.room.encryption", "") in room.state
+            lock = " [#50fa7b]\\[encrypted][/]" if is_encrypted else ""
+            self.update(
+                f"[bold]{_escape_markup(name)}[/bold]{lock}  {_escape_markup(topic)}"
+            )
         else:
             self.update("Select a room")
 

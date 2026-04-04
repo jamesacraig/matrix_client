@@ -177,7 +177,17 @@ class MainScreen(Screen):
         lines = [
             f"Logged in as {client.user_id}",
             f"Homeserver: {self.app.matrix_homeserver}",
+            f"Device ID: {client.device_id}",
             f"Rooms joined: {len(rooms)}",
+        ]
+        if client.crypto:
+            fp = _format_fingerprint(client.crypto.account.ed25519_key)
+            lines += [
+                "",
+                "E2EE: enabled",
+                f"Ed25519 fingerprint: {fp}",
+            ]
+        lines += [
             "",
             "Type /help for available commands.",
             "Type /join <room> to join a room.",
@@ -243,6 +253,8 @@ class MainScreen(Screen):
             "rooms": self._cmd_rooms,
             "nick": self._cmd_nick,
             "msg": self._cmd_msg,
+            "fingerprint": self._cmd_fingerprint,
+            "fp": self._cmd_fingerprint,
             "help": self._cmd_help,
         }
 
@@ -332,8 +344,23 @@ class MainScreen(Screen):
         lines = ["Joined rooms:"]
         for room_id, room in rooms.items():
             name = room.name or room_id
+            encrypted = ("m.room.encryption", "") in room.state
+            lock = " [encrypted]" if encrypted else ""
             marker = " ← (current)" if room_id == self._current_room_id else ""
-            lines.append(f"  {name}  [{room_id}]{marker}")
+            lines.append(f"  {name}{lock}  [{room_id}]{marker}")
+        self._system("\n".join(lines))
+
+    async def _cmd_fingerprint(self, arg: str) -> None:
+        client = self.app.matrix
+        if not client.crypto:
+            self._system("E2EE not enabled.")
+            return
+        fp = _format_fingerprint(client.crypto.account.ed25519_key)
+        lines = [
+            f"Device ID:  {client.device_id}",
+            f"Ed25519:    {fp}",
+            f"Curve25519: {client.crypto.account.curve25519_key}",
+        ]
         self._system("\n".join(lines))
 
     async def _cmd_nick(self, arg: str) -> None:
@@ -374,13 +401,23 @@ class MainScreen(Screen):
             "  /msg <room> <msg> — Send a message to a specific room\n"
             "  /nick <name>      — Set your display name\n"
             "  /rooms            — List joined rooms\n"
+            "  /fingerprint      — Show device keys and fingerprint\n"
             "  /quit             — Quit the client\n"
             "  /help             — Show this help\n"
             "\n"
-            "  Ctrl+Q also quits."
+            "  Ctrl+Q also quits.\n"
+            "\n"
+            "  * next to rooms/messages indicates encryption."
         )
 
     def _system(self, text: str) -> None:
         """Show a local system message in the timeline."""
         timeline = self.query_one("#timeline", MessageTimeline)
         timeline.append_system(text)
+
+
+def _format_fingerprint(key_b64: str) -> str:
+    """Format a base64 key as a human-readable fingerprint with colons."""
+    from matrix_client.crypto._keys import _b64decode
+    raw = _b64decode(key_b64)
+    return ":".join(f"{b:02x}" for b in raw)

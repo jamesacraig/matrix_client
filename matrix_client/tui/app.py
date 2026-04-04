@@ -54,7 +54,7 @@ class MatrixTUI(App):
 
     async def do_login(self, username: str, password: str) -> None:
         """Create the MatrixClient, log in, and run an initial sync."""
-        self.matrix = MatrixClient(self.matrix_homeserver)
+        self.matrix = MatrixClient(self.matrix_homeserver, enable_e2ee=True)
         await self.matrix.login(username, password)
         # Initial sync to populate room list (short timeout, no long-poll)
         resp = await self.matrix.api.sync(timeout_ms=0)
