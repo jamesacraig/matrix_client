@@ -282,10 +282,24 @@ class CryptoManager:
     ) -> None:
         """Store an inbound Megolm session received via to-device.
 
-        N9: Records the authenticated sender_key for later validation.
+        Only replaces an existing session if the new one has an earlier
+        first_known_index (can decrypt more messages).
         """
         session = InboundGroupSession(session_key)
-        self._inbound_group_sessions[(room_id, session.session_id)] = (
+        key = (room_id, session.session_id)
+        existing = self._inbound_group_sessions.get(key)
+        if existing:
+            existing_session, _ = existing
+            if existing_session.first_known_index <= session.first_known_index:
+                # Keep the existing session — it can decrypt more messages
+                logger.debug(
+                    "Keeping existing session %s (index %d <= %d)",
+                    session.session_id[:20],
+                    existing_session.first_known_index,
+                    session.first_known_index,
+                )
+                return
+        self._inbound_group_sessions[key] = (
             session, sender_key
         )
         logger.debug(
