@@ -101,12 +101,17 @@ class MatrixAPI:
 
     # -- Authentication --
 
-    async def login(self, user: str, password: str) -> LoginResponse:
-        data = await self._request("POST", "/login", json={
+    async def login(
+        self, user: str, password: str, device_id: str | None = None
+    ) -> LoginResponse:
+        body = {
             "type": "m.login.password",
             "identifier": {"type": "m.id.user", "user": user},
             "password": password,
-        })
+        }
+        if device_id:
+            body["device_id"] = device_id
+        data = await self._request("POST", "/login", json=body)
         resp = LoginResponse.from_dict(data)
         self._access_token = resp.access_token
         return resp

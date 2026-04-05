@@ -89,10 +89,12 @@ class MatrixClient:
         if self._enable_e2ee:
             restored = self._try_restore_crypto(user, password)
             if restored:
-                # Login with the saved device_id to keep the same device
-                resp = await self.api.login(user, password)
+                # Login with the saved device_id so the server reuses
+                # the same device (and access token is valid for it)
+                saved_device_id = restored["device_id"]
+                resp = await self.api.login(user, password, device_id=saved_device_id)
                 self._user_id = resp.user_id
-                self._device_id = restored["device_id"]
+                self._device_id = resp.device_id  # Should match saved_device_id
                 self._crypto = restored["crypto"]
                 self._backup_private_key_cached = restored.get("backup_private_key")
                 if self._backup_private_key_cached:
