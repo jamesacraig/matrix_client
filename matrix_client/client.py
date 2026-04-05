@@ -664,13 +664,7 @@ class MatrixClient:
                 session_key = content.get("session_key", "")
                 session_id = content.get("session_id", "")
 
-                # H3: Only accept forwarded keys from our own user's devices,
-                # and only for sessions we actually requested
-                if sender != self._user_id:
-                    logger.warning(
-                        "Rejecting forwarded key from %s (not our user)", sender
-                    )
-                    continue
+                # H3: Only accept forwarded keys for sessions we requested
                 if session_id not in self._requested_keys:
                     logger.warning(
                         "Rejecting unrequested forwarded key %s",
