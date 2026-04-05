@@ -290,6 +290,22 @@ class MatrixAPI:
             json={"messages": messages},
         )
 
+    # -- Device management --
+
+    async def get_devices(self) -> list[dict]:
+        """List all devices for the current user."""
+        data = await self._request("GET", "/devices")
+        return data.get("devices", [])
+
+    async def delete_devices(
+        self, device_ids: list[str], auth: dict | None = None
+    ) -> None:
+        """Delete multiple devices. May require UIA."""
+        body: dict = {"devices": device_ids}
+        if auth:
+            body["auth"] = auth
+        await self._request("POST", "/delete_devices", json=body)
+
     # -- E2EE: Cross-signing --
 
     # -- Message pagination --

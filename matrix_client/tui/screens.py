@@ -298,6 +298,8 @@ class MainScreen(Screen):
             "trust": self._cmd_trust,
             "recover": self._cmd_recover,
             "more": self._cmd_more,
+            "devices": self._cmd_devices,
+            "cleanup": self._cmd_cleanup_devices,
             "help": self._cmd_help,
         }
 
@@ -585,6 +587,65 @@ class MainScreen(Screen):
         except Exception as e:
             self._system(f"Failed to load messages: {e}")
 
+    async def _cmd_devices(self, arg: str) -> None:
+        """List all devices for our account."""
+        try:
+            devices = await self.app.matrix.api.get_devices()
+            current = self.app.matrix.device_id
+            lines = [f"Devices ({len(devices)}):"]
+            for dev in devices:
+                did = dev.get("device_id", "?")
+                name = dev.get("display_name", "")
+                last_seen = dev.get("last_seen_ts", 0)
+                marker = " ← current" if did == current else ""
+                name_str = f" ({name})" if name else ""
+                lines.append(f"  {did}{name_str}{marker}")
+            self._system("\n".join(lines))
+        except Exception as e:
+            self._system(f"Failed to list devices: {e}")
+
+    async def _cmd_cleanup_devices(self, arg: str) -> None:
+        """Remove all devices except the current one."""
+        client = self.app.matrix
+        current = client.device_id
+
+        try:
+            devices = await client.api.get_devices()
+            stale = [
+                d["device_id"] for d in devices
+                if d.get("device_id") != current
+            ]
+
+            if not stale:
+                self._system("No stale devices to clean up.")
+                return
+
+            self._system(
+                f"Removing {len(stale)} stale device(s), keeping {current}..."
+            )
+
+            # Bulk delete requires UIA — try with password auth
+            try:
+                await client.api.delete_devices(stale)
+            except Exception:
+                # Likely needs UIA — retry with password
+                if client._crypto_password:
+                    auth = {
+                        "type": "m.login.password",
+                        "identifier": {
+                            "type": "m.id.user",
+                            "user": client.user_id,
+                        },
+                        "password": client._crypto_password,
+                    }
+                    await client.api.delete_devices(stale, auth=auth)
+                else:
+                    raise
+
+            self._system(f"Removed {len(stale)} device(s). Only {current} remains.")
+        except Exception as e:
+            self._system(f"Failed to clean up devices: {e}")
+
     async def _cmd_recover(self, arg: str) -> None:
         """Recover Megolm sessions from server-side key backup."""
         if not arg:
@@ -646,6 +707,8 @@ class MainScreen(Screen):
             "  /trust [user]     — Show device trust state\n"
             "  /recover <key>    — Recover sessions from key backup\n"
             "  /more [count]     — Load older messages (default 50)\n"
+            "  /devices          — List all devices on this account\n"
+            "  /cleanup          — Remove all devices except current\n"
             "  /quit             — Quit the client\n"
             "  /help             — Show this help\n"
             "\n"
