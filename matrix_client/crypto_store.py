@@ -60,6 +60,7 @@ def save_crypto_state(
     sync_token: str | None,
     password: str,
     state_dir: Path | None = None,
+    backup_private_key: bytes | None = None,
 ) -> None:
     """Save crypto state to an encrypted file."""
     if state_dir is None:
@@ -83,6 +84,9 @@ def save_crypto_state(
             if crypto_manager.cross_signing else None
         ),
         "trust_store": crypto_manager.trust_store.to_dict(),
+        "backup_private_key": (
+            _b64encode(backup_private_key) if backup_private_key else None
+        ),
     }
 
     encrypted = pickle_data(state, passphrase=password)

@@ -94,6 +94,9 @@ class MatrixClient:
                 self._user_id = resp.user_id
                 self._device_id = restored["device_id"]
                 self._crypto = restored["crypto"]
+                self._backup_private_key_cached = restored.get("backup_private_key")
+                if self._backup_private_key_cached:
+                    logger.info("Restored backup private key from state")
                 logger.info(
                     "Restored crypto state, device %s", self._device_id
                 )
@@ -261,6 +264,7 @@ class MatrixClient:
         """Try to restore crypto state from disk."""
         try:
             from matrix_client.crypto_store import load_crypto_state, restore_crypto_manager
+            from matrix_client.crypto._keys import _b64decode
             # Construct a user_id to look up state (before login, we don't have it)
             # Try common forms: @user:homeserver
             import urllib.parse
@@ -270,10 +274,14 @@ class MatrixClient:
             if state is None:
                 return None
             cm = restore_crypto_manager(state)
+            # Restore backup private key if previously cached
+            backup_key_b64 = state.get("backup_private_key")
+            backup_key = _b64decode(backup_key_b64) if backup_key_b64 else None
             return {
                 "crypto": cm,
                 "device_id": state["device_id"],
                 "sync_token": state.get("sync_token"),
+                "backup_private_key": backup_key,
             }
         except Exception:
             logger.warning("Failed to restore crypto state", exc_info=True)
@@ -348,9 +356,12 @@ class MatrixClient:
         backup private key. Returns True if the session was recovered.
         """
         if not self._backup_private_key_cached:
+            logger.debug("No backup private key cached, skipping auto-recovery")
             return False
         if not await self._ensure_backup_info():
+            logger.debug("No backup info available, skipping auto-recovery")
             return False
+        logger.info("Attempting auto-recovery for session %s in %s", session_id[:20], room_id)
         try:
             from matrix_client.crypto.key_backup import decrypt_backup_session
 
@@ -389,7 +400,8 @@ class MatrixClient:
             from matrix_client.crypto_store import save_crypto_state
             sync_token = await self.store.get_sync_token()
             save_crypto_state(
-                self._crypto, self._device_id, sync_token, self._crypto_password
+                self._crypto, self._device_id, sync_token, self._crypto_password,
+                backup_private_key=self._backup_private_key_cached,
             )
         except Exception:
             logger.warning("Failed to save crypto state", exc_info=True)
