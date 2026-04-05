@@ -197,10 +197,34 @@ class MatrixClient:
             ev = self._try_decrypt(ev)
             if was_encrypted and ev.type != "m.room.encrypted":
                 logger.info("Decrypted event %s → %s", ev.event_id, ev.type)
+            # Handle edits: update the original event in the timeline
+            relates_to = ev.content.get("m.relates_to", {})
+            is_edit = relates_to.get("rel_type") == "m.replace"
+
             if isinstance(store, MemoryStore):
-                if ev.is_state:
-                    await store.apply_state(room_data.room_id, ev)
-                await store.append_timeline(room_data.room_id, ev)
+                if is_edit:
+                    # Find and update the original event
+                    orig_id = relates_to.get("event_id", "")
+                    room = await store.get_room(room_data.room_id)
+                    if room and orig_id:
+                        for i, old_ev in enumerate(room.timeline):
+                            if old_ev.event_id == orig_id:
+                                # Replace with a copy carrying the new content
+                                room.timeline[i] = Event(
+                                    event_id=old_ev.event_id,
+                                    type=old_ev.type,
+                                    sender=old_ev.sender,
+                                    room_id=old_ev.room_id,
+                                    content=ev.content,
+                                    origin_server_ts=old_ev.origin_server_ts,
+                                    state_key=old_ev.state_key,
+                                    unsigned=old_ev.unsigned,
+                                )
+                                break
+                else:
+                    if ev.is_state:
+                        await store.apply_state(room_data.room_id, ev)
+                    await store.append_timeline(room_data.room_id, ev)
             self.events.emit(ev)
 
         # Process ephemeral events (typing, receipts)

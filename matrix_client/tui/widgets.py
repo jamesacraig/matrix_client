@@ -107,6 +107,14 @@ class MessageTimeline(VerticalScroll):
             self.append_system("Unable to decrypt message")
             return
 
+        # Handle edits: m.relates_to with rel_type "m.replace"
+        relates_to = event.content.get("m.relates_to", {})
+        if relates_to.get("rel_type") == "m.replace":
+            # This is an edit — use the new content and skip rendering
+            # as a new message. The timeline re-render from the store
+            # will pick up the edited content.
+            return
+
         if event.type == "m.room.message":
             self._render_message(event)
         elif event.type == "m.room.member":
@@ -127,23 +135,26 @@ class MessageTimeline(VerticalScroll):
         """Render an m.room.message event."""
         sender = _short_sender(event.sender)
         time_str = _format_time(event.origin_server_ts)
-        msgtype = event.content.get("msgtype", "m.text")
+        # Use m.new_content if this event carries an edit
+        content = event.content.get("m.new_content", event.content)
+        msgtype = content.get("msgtype", "m.text")
         encrypted = event.unsigned.get("encrypted", False)
         badge = "[#50fa7b]*[/] " if encrypted else ""
 
+        body = content.get("body", "")
+        edited = " [dim](edited)[/dim]" if "m.new_content" in event.content else ""
+
         if msgtype == "m.emote":
-            body = event.body or ""
-            line = f"{badge}[dim]{time_str}[/dim]  [italic]* {sender} {_escape_markup(body)}[/italic]"
+            line = f"{badge}[dim]{time_str}[/dim]  [italic]* {sender} {_escape_markup(body)}[/italic]{edited}"
         elif msgtype in ("m.image", "m.file", "m.audio", "m.video"):
-            filename = event.content.get("body", msgtype)
-            type_label = msgtype.split(".")[1]  # image, file, audio, video
+            filename = body or msgtype
+            type_label = msgtype.split(".")[1]
             line = f"{badge}[bold]{sender}[/bold]  [dim]{time_str}[/dim]  [dim]\\[{type_label}: {_escape_markup(filename)}][/dim]"
         elif msgtype == "m.notice":
-            body = event.body or ""
-            line = f"{badge}[bold]{sender}[/bold]  [dim]{time_str}[/dim]  [dim]{_escape_markup(body)}[/dim]"
+            line = f"{badge}[bold]{sender}[/bold]  [dim]{time_str}[/dim]  [dim]{_escape_markup(body)}[/dim]{edited}"
         else:
-            body = event.body or event.content.get("msgtype", "[no body]")
-            line = f"{badge}[bold]{sender}[/bold]  [dim]{time_str}[/dim]  {_escape_markup(body)}"
+            body = body or "[no body]"
+            line = f"{badge}[bold]{sender}[/bold]  [dim]{time_str}[/dim]  {_escape_markup(body)}{edited}"
 
         static = Static(line, classes="message", markup=True)
         self.mount(static)
