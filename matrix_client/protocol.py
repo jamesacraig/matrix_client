@@ -72,7 +72,7 @@ class MatrixAPI:
     ) -> dict:
         import asyncio as _asyncio
 
-        for attempt in range(5):
+        while True:
             response = await self._client.request(
                 method,
                 self._url(path),
@@ -101,8 +101,6 @@ class MatrixAPI:
             if response.status_code >= 400:
                 raise MatrixAPIError.from_response(response)
             return response.json()
-        # Exhausted retries
-        raise MatrixAPIError.from_response(response)
 
     # -- Authentication --
 
