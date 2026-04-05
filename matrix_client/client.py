@@ -326,25 +326,33 @@ class MatrixClient:
             "requesting_device_id": self._device_id,
         }
 
-        # Send to all our own devices (they might have the key)
+        # Send to our own devices AND the message sender's devices
         try:
-            devices = self._crypto.get_devices_for_user(self._user_id)
-            if not devices:
-                # Query our own devices first
-                resp = await self.api.query_keys([self._user_id])
-                self._crypto.update_device_cache(resp)
-                devices = self._crypto.get_devices_for_user(self._user_id)
+            sender_user = event.sender
+            target_users = {self._user_id}
+            if sender_user and sender_user != self._user_id:
+                target_users.add(sender_user)
+
+            # Ensure we have device info for target users
+            for uid in target_users:
+                if not self._crypto.get_devices_for_user(uid):
+                    resp = await self.api.query_keys([uid])
+                    self._crypto.update_device_cache(resp)
 
             messages: dict[str, dict[str, dict]] = {}
-            for dev_id in devices:
-                if dev_id != self._device_id:
-                    messages.setdefault(self._user_id, {})[dev_id] = request_content
+            for uid in target_users:
+                devices = self._crypto.get_devices_for_user(uid)
+                for dev_id in devices:
+                    if uid == self._user_id and dev_id == self._device_id:
+                        continue  # Skip ourselves
+                    messages.setdefault(uid, {})[dev_id] = request_content
 
+            total = sum(len(d) for d in messages.values())
             if messages:
                 await self.api.send_to_device("m.room_key_request", messages)
                 logger.info(
-                    "Sent key request for session %s to %d devices",
-                    session_id[:20], len(messages.get(self._user_id, {})),
+                    "Sent key request for session %s to %d devices (%s)",
+                    session_id[:20], total, list(messages.keys()),
                 )
         except Exception:
             logger.warning("Failed to send key request", exc_info=True)
