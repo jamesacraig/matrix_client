@@ -86,10 +86,15 @@ class MatrixAPI:
                     retry_ms = response.json().get("retry_after_ms", 5000)
                 except Exception:
                     retry_ms = 5000
-                retry_secs = retry_ms / 1000
-                if self._on_status:
-                    self._on_status(f"Rate limited (retrying in {retry_secs:.0f}s)")
-                await _asyncio.sleep(retry_secs)
+                # Cap at 30s regardless of what the server says
+                retry_secs = min(retry_ms / 1000, 30)
+                # Countdown so the user sees progress
+                remaining = int(retry_secs)
+                while remaining > 0:
+                    if self._on_status:
+                        self._on_status(f"Rate limited (retrying in {remaining}s)")
+                    await _asyncio.sleep(1)
+                    remaining -= 1
                 if self._on_status:
                     self._on_status("Reconnecting...")
                 continue
