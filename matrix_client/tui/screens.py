@@ -173,6 +173,17 @@ class MainScreen(Screen):
             async for event in events:
                 if event.type in ("m.room.message", "m.room.encrypted"):
                     self.post_message(NewMatrixMessage(event))
+                elif event.type == "m.room.member":
+                    membership = event.content.get("membership", "")
+                    if membership == "invite":
+                        # Show invite notification on status view
+                        sender = event.sender
+                        room_id = event.room_id
+                        self._system(
+                            f"Invite from {sender} to room {room_id}\n"
+                            f"  /accept {room_id}"
+                        )
+                    self.post_message(RoomStateChanged(event))
                 elif event.is_state:
                     self.post_message(RoomStateChanged(event))
 
@@ -282,6 +293,7 @@ class MainScreen(Screen):
             "q": self._cmd_quit,
             "join": self._cmd_join,
             "j": self._cmd_join,
+            "accept": self._cmd_join,
             "leave": self._cmd_leave,
             "part": self._cmd_leave,
             "invite": self._cmd_invite,
@@ -692,6 +704,7 @@ class MainScreen(Screen):
         self._system(
             "Available commands:\n"
             "  /join <room>      — Join a room by ID or alias\n"
+            "  /accept <room>    — Accept a room invite\n"
             "  /leave [room]     — Leave current room (or specified room)\n"
             "  /part [room]      — Alias for /leave\n"
             "  /invite <user>    — Invite a user to the current room\n"
