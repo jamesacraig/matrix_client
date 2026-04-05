@@ -138,6 +138,7 @@ class MainScreen(Screen):
         self._current_room_id: str = STATUS_ROOM_ID
         # Pagination: {room_id: prev_batch token}
         self._prev_batch: dict[str, str] = {}
+        self._last_invite: str | None = None
 
     def compose(self) -> ComposeResult:
         yield RoomList(id="room-list")
@@ -176,12 +177,12 @@ class MainScreen(Screen):
                 elif event.type == "m.room.member":
                     membership = event.content.get("membership", "")
                     if membership == "invite":
-                        # Show invite notification on status view
                         sender = event.sender
                         room_id = event.room_id
+                        self._last_invite = room_id
                         self._system(
                             f"Invite from {sender} to room {room_id}\n"
-                            f"  /accept {room_id}"
+                            f"  Type /accept to join"
                         )
                     self.post_message(RoomStateChanged(event))
                 elif event.is_state:
@@ -293,7 +294,7 @@ class MainScreen(Screen):
             "q": self._cmd_quit,
             "join": self._cmd_join,
             "j": self._cmd_join,
-            "accept": self._cmd_join,
+            "accept": self._cmd_accept,
             "leave": self._cmd_leave,
             "part": self._cmd_leave,
             "invite": self._cmd_invite,
@@ -317,6 +318,14 @@ class MainScreen(Screen):
 
     async def _cmd_quit(self, arg: str) -> None:
         await self.app.action_quit()
+
+    async def _cmd_accept(self, arg: str) -> None:
+        """Accept a room invite. Defaults to the most recent invite."""
+        room_id = arg.strip() if arg else self._last_invite
+        if not room_id:
+            self._system("No pending invite. Usage: /accept [room_id]")
+            return
+        await self._cmd_join(room_id)
 
     async def _cmd_join(self, arg: str) -> None:
         if not arg:
