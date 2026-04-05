@@ -258,7 +258,10 @@ class MainScreen(Screen):
             if room:
                 timeline.load_timeline(room.timeline)
                 # Auto-load more if the timeline doesn't fill the screen
-                if len(room.timeline) < 30:
+                displayable = {"m.room.message", "m.room.encrypted",
+                               "m.room.member", "m.reaction", "m.room.redaction"}
+                visible = sum(1 for ev in room.timeline if ev.type in displayable)
+                if visible < 30:
                     await self._load_more_messages(silent=True)
             else:
                 timeline.clear_messages()
@@ -657,20 +660,29 @@ class MainScreen(Screen):
                 self._prev_batch[room_id] = end_token
 
             from matrix_client.store import MemoryStore
+            room = await client.get_room(room_id)
+            if not room:
+                return
+
+            # Deduplicate: collect existing event IDs
+            existing_ids = {ev.event_id for ev in room.timeline}
+
+            new_events = []
             for ev_data in reversed(events):
                 ev = EventModel.from_dict(ev_data, room_id)
+                if ev.event_id in existing_ids:
+                    continue  # Skip duplicates
                 ev = client._try_decrypt(ev)
-                if isinstance(client.store, MemoryStore):
-                    room = await client.get_room(room_id)
-                    if room:
-                        room.timeline.insert(0, ev)
+                new_events.append(ev)
 
-            room = await client.get_room(room_id)
-            if room:
-                timeline = self.query_one("#timeline", MessageTimeline)
-                timeline.load_timeline(room.timeline)
-                # Reset loading flag so scroll-to-top can trigger again
-                timeline._loading_more = False
+            # Prepend all new events at once
+            if new_events and isinstance(client.store, MemoryStore):
+                room.timeline[:0] = new_events
+
+            timeline = self.query_one("#timeline", MessageTimeline)
+            timeline.load_timeline(room.timeline)
+            # Reset loading flag so scroll-to-top can trigger again
+            timeline._loading_more = False
 
             if not silent:
                 self._system(f"Loaded {len(events)} older messages.")
