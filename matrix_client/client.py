@@ -833,13 +833,11 @@ class MatrixClient:
         )
         to_device_messages: dict[str, dict[str, dict]] = {}
 
+        skipped = 0
         for dev in devices_to_share:
             olm_session = self._crypto.get_olm_session(dev.curve25519_key)
             if olm_session is None:
-                logger.warning(
-                    "No Olm session for %s:%s, skipping key share",
-                    dev.user_id, dev.device_id,
-                )
+                skipped += 1
                 continue
 
             # Per Matrix spec, the Olm plaintext must include sender/recipient
@@ -868,11 +866,13 @@ class MatrixClient:
                     dev.user_id, dev.device_id,
                 )
 
+        shared_count = sum(len(d) for d in to_device_messages.values())
         if to_device_messages:
             await self.api.send_to_device("m.room.encrypted", to_device_messages)
+        if shared_count or skipped:
             logger.info(
-                "Shared Megolm session for %s with %d devices",
-                room_id, sum(len(d) for d in to_device_messages.values()),
+                "Megolm session for %s: shared with %d, skipped %d (no OTK)",
+                room_id, shared_count, skipped,
             )
 
     # -- Lifecycle --
