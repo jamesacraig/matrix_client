@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 
+from textual import work
 from textual.app import App
 
 from matrix_client.client import MatrixClient
@@ -54,19 +55,25 @@ class MatrixTUI(App):
         if user and password:
             loading = LoadingScreen()
             self.push_screen(loading)
-            try:
-                self.matrix_homeserver = homeserver
-                await self.do_login(
-                    user, password, on_status=loading.set_status
-                )
-                self.pop_screen()
-                self.push_screen(MainScreen())
-                return
-            except Exception:
-                logger.exception("Auto-login from env vars failed")
-                self.pop_screen()
+            self.matrix_homeserver = homeserver
+            self._auto_login(user, password, loading)
+            return
 
         self.push_screen(LoginScreen())
+
+    @work(exclusive=True)
+    async def _auto_login(
+        self, user: str, password: str, loading: LoadingScreen
+    ) -> None:
+        """Run auto-login in a worker so the loading screen can render."""
+        try:
+            await self.do_login(user, password, on_status=loading.set_status)
+            self.pop_screen()
+            self.push_screen(MainScreen())
+        except Exception:
+            logger.exception("Auto-login from env vars failed")
+            self.pop_screen()
+            self.push_screen(LoginScreen())
 
     async def do_login(
         self,
