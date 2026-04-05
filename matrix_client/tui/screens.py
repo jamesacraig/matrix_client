@@ -171,7 +171,7 @@ class MainScreen(Screen):
     async def _listen_events(self) -> None:
         async with self.app.matrix.events.subscribe(None) as events:
             async for event in events:
-                if event.type == "m.room.message":
+                if event.type in ("m.room.message", "m.room.encrypted"):
                     self.post_message(NewMatrixMessage(event))
                 elif event.is_state:
                     self.post_message(RoomStateChanged(event))

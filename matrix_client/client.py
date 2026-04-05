@@ -48,8 +48,9 @@ class MatrixClient:
         self._crypto_password: str | None = None  # For state persistence
         # Pending undecryptable events: {session_id: [Event, ...]}
         self._pending_decrypt: dict[str, list[Event]] = {}
-        # Session IDs we've already requested keys for
-        self._requested_keys: set[str] = set()
+        # Session IDs we've already requested keys for: {session_id: timestamp}
+        self._requested_keys: dict[str, float] = {}
+        self._key_request_retry_secs: float = 60  # Retry after 60s
         # M1: Track emitted event IDs to prevent duplicate emission
         self._emitted_event_ids: set[str] = set()
         # Active SAS verification: {transaction_id: (SASVerification, timestamp)}
@@ -464,10 +465,13 @@ class MatrixClient:
         except ValueError as e:
             logger.info("Cannot decrypt event %s: %s", event.event_id, e)
             # Queue key request for missing sessions
+            import time as _time
             session_id = event.content.get("session_id", "")
-            if session_id and session_id not in self._requested_keys:
+            now = _time.monotonic()
+            last_req = self._requested_keys.get(session_id, 0)
+            if session_id and (now - last_req > self._key_request_retry_secs):
                 self._pending_decrypt.setdefault(session_id, []).append(event)
-                self._requested_keys.add(session_id)
+                self._requested_keys[session_id] = now
                 # Fire-and-forget: try backup recovery first, then key request
                 asyncio.create_task(
                     self._recover_or_request_key(event), name="key-recover"
