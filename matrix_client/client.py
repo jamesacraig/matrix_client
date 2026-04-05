@@ -58,6 +58,8 @@ class MatrixClient:
         self._verification_ttl: float = 600  # 10 minutes
         # Callback for verification events (set by TUI)
         self.on_verification_event: Callable | None = None
+        # Callback for typing events: (room_id, [user_ids])
+        self.on_typing: Callable | None = None
         # Key backup: cached version, public key, and private key (after /recover)
         self._backup_version: str | None = None
         self._backup_public_key: bytes | None = None
@@ -200,6 +202,13 @@ class MatrixClient:
                     await store.apply_state(room_data.room_id, ev)
                 await store.append_timeline(room_data.room_id, ev)
             self.events.emit(ev)
+
+        # Process ephemeral events (typing, receipts)
+        for eph in room_data.ephemeral_events:
+            etype = eph.get("type", "")
+            if etype == "m.typing" and self.on_typing:
+                user_ids = eph.get("content", {}).get("user_ids", [])
+                self.on_typing(room_data.room_id, user_ids)
 
     # -- Messaging --
 

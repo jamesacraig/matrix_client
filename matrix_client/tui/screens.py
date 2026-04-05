@@ -24,6 +24,7 @@ from matrix_client.tui.widgets import (
     RoomHeader,
     RoomList,
     StatusBar,
+    TypingIndicator,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +146,7 @@ class MainScreen(Screen):
         with Vertical(id="chat-panel"):
             yield RoomHeader(id="room-header")
             yield MessageTimeline(id="timeline")
+            yield TypingIndicator(id="typing", markup=True)
             yield MessageInput(id="msg-input")
         yield StatusBar(id="status-bar")
 
@@ -153,9 +155,10 @@ class MainScreen(Screen):
         self._set_status("Syncing...")
         if self.app.matrix and self.app.matrix.api:
             self.app.matrix.api._on_status = self._set_status
-        # Wire verification event callback for incoming verifications
+        # Wire callbacks
         if self.app.matrix:
             self.app.matrix.on_verification_event = self._on_verification_event
+            self.app.matrix.on_typing = self._on_typing
         # Populate room list from initial sync state
         await self._refresh_room_list()
         # Show status view by default
@@ -170,28 +173,34 @@ class MainScreen(Screen):
 
     @work(exclusive=True, group="event-listener")
     async def _listen_events(self) -> None:
+        _TIMELINE_TYPES = {
+            "m.room.message", "m.room.encrypted", "m.room.member",
+            "m.reaction", "m.room.redaction",
+        }
         async with self.app.matrix.events.subscribe(None) as events:
             async for event in events:
-                if event.type in ("m.room.message", "m.room.encrypted"):
+                if event.type in _TIMELINE_TYPES:
+                    if event.type == "m.room.member":
+                        membership = event.content.get("membership", "")
+                        if membership == "invite":
+                            self._last_invite = event.room_id
+                            self._system(
+                                f"Invite from {event.sender} to "
+                                f"room {event.room_id}\n"
+                                f"  Type /accept to join"
+                            )
                     self.post_message(NewMatrixMessage(event))
-                elif event.type == "m.room.member":
-                    membership = event.content.get("membership", "")
-                    if membership == "invite":
-                        sender = event.sender
-                        room_id = event.room_id
-                        self._last_invite = room_id
-                        self._system(
-                            f"Invite from {sender} to room {room_id}\n"
-                            f"  Type /accept to join"
-                        )
-                    self.post_message(RoomStateChanged(event))
+                    # Member events are also state changes
+                    if event.is_state:
+                        self.post_message(RoomStateChanged(event))
                 elif event.is_state:
                     self.post_message(RoomStateChanged(event))
 
     async def _refresh_room_list(self) -> None:
         rooms = await self.app.matrix.get_all_rooms()
         room_list = self.query_one("#room-list", RoomList)
-        await room_list.set_rooms(rooms)
+        uid = self.app.matrix.user_id or ""
+        await room_list.set_rooms(rooms, our_user_id=uid)
 
     # -- Event handlers --
 
@@ -205,7 +214,8 @@ class MainScreen(Screen):
             await self._show_status_view(timeline)
         else:
             room = await self.app.matrix.get_room(message.room_id)
-            header.set_room(room)
+            uid = self.app.matrix.user_id or ""
+            header.set_room(room, our_user_id=uid)
             if room:
                 timeline.load_timeline(room.timeline)
             else:
@@ -256,7 +266,8 @@ class MainScreen(Screen):
         # Update header if the current room's state changed
         if message.event.room_id == self._current_room_id:
             room = await self.app.matrix.get_room(self._current_room_id)
-            self.query_one("#room-header", RoomHeader).set_room(room)
+            uid = self.app.matrix.user_id or ""
+            self.query_one("#room-header", RoomHeader).set_room(room, our_user_id=uid)
 
     async def on_message_submitted(self, message: MessageSubmitted) -> None:
         body = message.body
@@ -743,6 +754,18 @@ class MainScreen(Screen):
         """Show a local system message in the timeline."""
         timeline = self.query_one("#timeline", MessageTimeline)
         timeline.append_system(text)
+
+    def _on_typing(self, room_id: str, user_ids: list[str]) -> None:
+        """Handle typing indicator updates."""
+        if room_id != self._current_room_id:
+            return
+        try:
+            uid = self.app.matrix.user_id or ""
+            self.query_one("#typing", TypingIndicator).set_typing(
+                user_ids, our_user_id=uid
+            )
+        except Exception:
+            pass
 
     def _set_status(self, text: str) -> None:
         """Update the status bar text."""

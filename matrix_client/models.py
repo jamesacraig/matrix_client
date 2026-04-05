@@ -68,6 +68,40 @@ class Room:
                 result[state_key] = ev.content.get("membership", "leave")
         return result
 
+    def display_name(self, our_user_id: str = "") -> str:
+        """Human-friendly room name, falling back to member names for DMs."""
+        if self.name:
+            return self.name
+        # Derive name from members (for DMs and unnamed rooms)
+        joined = [
+            uid for uid, membership in self.members.items()
+            if membership == "join" and uid != our_user_id
+        ]
+        if not joined:
+            # Might be an invite — check invite members too
+            joined = [
+                uid for uid, membership in self.members.items()
+                if membership in ("join", "invite") and uid != our_user_id
+            ]
+        if joined:
+            # Use display names from member events if available
+            names = []
+            for uid in joined[:3]:
+                ev = self.state.get(("m.room.member", uid))
+                dname = ev.content.get("displayname") if ev else None
+                names.append(dname or _short_user_id(uid))
+            if len(joined) > 3:
+                names.append(f"and {len(joined) - 3} others")
+            return ", ".join(names)
+        return self.room_id
+
+
+def _short_user_id(user_id: str) -> str:
+    """@user:server → user"""
+    if user_id.startswith("@") and ":" in user_id:
+        return user_id[1:].split(":")[0]
+    return user_id
+
 
 @dataclass(frozen=True)
 class LoginResponse:
@@ -95,6 +129,7 @@ class RoomSyncData:
     room_id: str
     state_events: list[Event] = field(default_factory=list)
     timeline_events: list[Event] = field(default_factory=list)
+    ephemeral_events: list[dict] = field(default_factory=list)
     prev_batch: str = ""
 
 
@@ -123,10 +158,14 @@ class SyncResponse:
                 Event.from_dict(e, room_id)
                 for e in room_data.get("timeline", {}).get("events", [])
             ]
+            ephemeral = [
+                e for e in room_data.get("ephemeral", {}).get("events", [])
+            ]
             rooms_join.append(RoomSyncData(
                 room_id=room_id,
                 state_events=state_events,
                 timeline_events=timeline_events,
+                ephemeral_events=ephemeral,
                 prev_batch=room_data.get("timeline", {}).get("prev_batch", ""),
             ))
 
