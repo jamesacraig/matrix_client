@@ -79,6 +79,9 @@ def save_crypto_state(
         "device_cache": _serialize_device_cache(
             crypto_manager._device_cache
         ),
+        "olm_sessions": _serialize_olm_sessions(
+            crypto_manager._olm_sessions
+        ),
         "cross_signing": (
             crypto_manager.cross_signing.to_dict()
             if crypto_manager.cross_signing else None
@@ -176,6 +179,18 @@ def restore_crypto_manager(state: dict):
                 ed25519_key=dev_data["ed25519_key"],
             )
 
+    # Restore Olm sessions
+    from matrix_client.crypto._olm_session import Session as OlmSession
+    for curve_key, session_dicts in state.get("olm_sessions", {}).items():
+        sessions = []
+        for sd in session_dicts:
+            try:
+                sessions.append(OlmSession.from_dict(sd))
+            except Exception:
+                logger.warning("Failed to restore Olm session", exc_info=True)
+        if sessions:
+            cm._olm_sessions[curve_key] = sessions
+
     # Restore cross-signing keys
     from matrix_client.crypto.cross_signing import CrossSigningKeys, TrustStore
     cs_data = state.get("cross_signing")
@@ -229,6 +244,19 @@ def _serialize_inbound_sessions(sessions: dict) -> list[dict]:
                 "Failed to export session %s for room %s",
                 session_id, room_id, exc_info=True,
             )
+    return result
+
+
+def _serialize_olm_sessions(sessions: dict) -> dict:
+    """Serialize Olm sessions: {curve25519_key: [Session, ...]}"""
+    result = {}
+    for key, session_list in sessions.items():
+        result[key] = []
+        for session in session_list:
+            try:
+                result[key].append(session.to_dict())
+            except Exception:
+                logger.warning("Failed to serialize Olm session", exc_info=True)
     return result
 
 

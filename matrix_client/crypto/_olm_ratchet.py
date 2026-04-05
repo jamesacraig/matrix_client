@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from matrix_client.crypto._cipher import hkdf_derive, hmac_sha256
-from matrix_client.crypto._keys import Curve25519Keypair
+from matrix_client.crypto._keys import Curve25519Keypair, _b64decode, _b64encode
 
 
 # HKDF info strings from the Olm spec
@@ -40,6 +40,21 @@ class ChainState:
             ratchet_key=self.ratchet_key,
             chain_key=self.chain_key,
             index=self.index,
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "ratchet_key": _b64encode(self.ratchet_key),
+            "chain_key": _b64encode(self.chain_key),
+            "index": self.index,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ChainState:
+        return cls(
+            ratchet_key=_b64decode(data["ratchet_key"]),
+            chain_key=_b64decode(data["chain_key"]),
+            index=data["index"],
         )
 
 
@@ -76,6 +91,50 @@ class RatchetState:
         self.receiving_chain = snap.receiving_chain
         self.our_ratchet_key = snap.our_ratchet_key
         self.skipped_keys = snap.skipped_keys
+
+    def to_dict(self) -> dict:
+        skipped = [
+            {
+                "ratchet_key": _b64encode(rk),
+                "index": idx,
+                "message_key": _b64encode(mk),
+            }
+            for (rk, idx), mk in self.skipped_keys.items()
+        ]
+        return {
+            "root_key": _b64encode(self.root_key),
+            "sending_chain": self.sending_chain.to_dict() if self.sending_chain else None,
+            "receiving_chain": self.receiving_chain.to_dict() if self.receiving_chain else None,
+            "our_ratchet_key": (
+                _b64encode(self.our_ratchet_key.private_key_bytes)
+                if self.our_ratchet_key else None
+            ),
+            "skipped_keys": skipped,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> RatchetState:
+        skipped = {}
+        for entry in data.get("skipped_keys", []):
+            key = (_b64decode(entry["ratchet_key"]), entry["index"])
+            skipped[key] = _b64decode(entry["message_key"])
+        rk_b64 = data.get("our_ratchet_key")
+        return cls(
+            root_key=_b64decode(data["root_key"]),
+            sending_chain=(
+                ChainState.from_dict(data["sending_chain"])
+                if data.get("sending_chain") else None
+            ),
+            receiving_chain=(
+                ChainState.from_dict(data["receiving_chain"])
+                if data.get("receiving_chain") else None
+            ),
+            our_ratchet_key=(
+                Curve25519Keypair.from_private_bytes(_b64decode(rk_b64))
+                if rk_b64 else None
+            ),
+            skipped_keys=skipped,
+        )
 
 
 @dataclass

@@ -66,6 +66,42 @@ class Session:
     def has_received_message(self) -> bool:
         return self._has_received
 
+    def to_dict(self) -> dict:
+        """Serialize session state for persistence."""
+        from matrix_client.crypto._keys import _b64encode
+        result = {
+            "ratchet": self._ratchet.to_dict(),
+            "is_outbound": self._is_outbound,
+            "has_received": self._has_received,
+            "session_id": self._session_id,
+        }
+        if self._base_key:
+            result["base_key"] = _b64encode(self._base_key)
+        if self._their_one_time_key:
+            result["their_one_time_key"] = _b64encode(self._their_one_time_key)
+        if self._our_identity_key:
+            result["our_identity_key"] = _b64encode(self._our_identity_key)
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Session:
+        """Restore session from serialized state."""
+        from matrix_client.crypto._keys import _b64decode
+        ratchet = RatchetState.from_dict(data["ratchet"])
+        session = cls(
+            ratchet=ratchet,
+            is_outbound=data["is_outbound"],
+            session_id=data.get("session_id", ""),
+        )
+        session._has_received = data.get("has_received", False)
+        if "base_key" in data:
+            session._base_key = _b64decode(data["base_key"])
+        if "their_one_time_key" in data:
+            session._their_one_time_key = _b64decode(data["their_one_time_key"])
+        if "our_identity_key" in data:
+            session._our_identity_key = _b64decode(data["our_identity_key"])
+        return session
+
     @classmethod
     def create_outbound(
         cls,
