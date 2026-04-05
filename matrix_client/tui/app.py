@@ -16,7 +16,7 @@ _LOG_FILE = os.environ.get("MATRIX_LOG", "matrix_tui.log")
 # Set up file logging before anything else
 logging.basicConfig(
     filename=_LOG_FILE,
-    level=logging.INFO,
+    level=logging.WARNING,
     format="%(asctime)s %(name)s %(levelname)s: %(message)s",
 )
 
@@ -43,7 +43,7 @@ class MatrixTUI(App):
         self.matrix: MatrixClient | None = None
         self.matrix_homeserver: str = ""
         self.default_homeserver = os.environ.get(
-            "MATRIX_HOMESERVER", "https://matrix.darkdevices.com"
+            "MATRIX_HOMESERVER", "https://matrix.org"
         )
 
     async def on_mount(self) -> None:

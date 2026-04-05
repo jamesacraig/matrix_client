@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Example echo bot for matrix.darkdevices.com.
+"""Example echo bot for matrix.org.
 
 Configure via environment variables:
-    MATRIX_HOMESERVER  (default: https://matrix.darkdevices.com)
+    MATRIX_HOMESERVER  (default: https://matrix.org)
     MATRIX_USER
     MATRIX_PASSWORD
 
@@ -23,7 +23,7 @@ logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s: %(message)s",
 )
 
-homeserver = os.environ.get("MATRIX_HOMESERVER", "https://matrix.darkdevices.com")
+homeserver = os.environ.get("MATRIX_HOMESERVER", "https://matrix.org")
 user = os.environ.get("MATRIX_USER")
 password = os.environ.get("MATRIX_PASSWORD")
 

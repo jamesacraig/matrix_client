@@ -5,8 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "matrix-client"
 version = "0.1.0"
-description = "A Python Matrix client with pluggable frontends"
+description = "A Python Matrix client with pluggable frontends and pure-Python E2EE"
 requires-python = ">=3.12"
+license = {text = "MIT"}
+readme = "README.md"
 dependencies = [
     "httpx>=0.27",
 ]
@@ -18,10 +20,16 @@ crypto = [
 tui = [
     "textual>=1.0",
 ]
+all = [
+    "matrix-client[crypto,tui]",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
 ]
+
+[project.scripts]
+matrix-tui = "matrix_client.tui.__main__:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
