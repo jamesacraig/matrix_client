@@ -291,6 +291,12 @@ class MatrixClient:
 
         # Encrypt
         encrypted_content = self._crypto.encrypt_room_message(room_id, content)
+
+        # Duplicate m.relates_to in the outer content so the server
+        # can handle aggregation (edits, reactions) without decrypting
+        if "m.relates_to" in content:
+            encrypted_content["m.relates_to"] = content["m.relates_to"]
+
         return await self.api.send_event(
             room_id, "m.room.encrypted", encrypted_content
         )
