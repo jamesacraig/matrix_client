@@ -236,7 +236,11 @@ class RoomHeader(Static):
 
 
 class MessageInput(Input):
-    """Message input bar that emits MessageSubmitted on Enter."""
+    """Message input bar with history and edit support.
+
+    Up/Down arrows cycle through sent message history.
+    When editing a previous message, sends an edit event.
+    """
 
     DEFAULT_CSS = """
     MessageInput {
@@ -247,12 +251,64 @@ class MessageInput(Input):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(placeholder="Type a message...", **kwargs)
+        # History: list of (body, event_id) tuples
+        self._history: list[tuple[str, str]] = []
+        self._history_pos: int = -1  # -1 = not browsing history
+        self._draft: str = ""  # Saved draft when browsing
+
+    def record_sent(self, body: str, event_id: str) -> None:
+        """Record a sent message for history/editing."""
+        self._history.append((body, event_id))
 
     def action_submit(self) -> None:
         body = self.value.strip()
         if body:
-            self.post_message(MessageSubmitted(body))
+            if self._history_pos >= 0:
+                # Editing a previous message
+                _, event_id = self._history[self._history_pos]
+                self.post_message(MessageSubmitted(body, edit_event_id=event_id))
+                # Update history entry
+                self._history[self._history_pos] = (body, event_id)
+            else:
+                self.post_message(MessageSubmitted(body))
+            self._history_pos = -1
+            self._draft = ""
             self.value = ""
+
+    def _on_key(self, event) -> None:
+        if event.key == "up" and not self.value:
+            # Browse history backwards
+            if self._history:
+                if self._history_pos == -1:
+                    self._draft = self.value
+                    self._history_pos = len(self._history) - 1
+                elif self._history_pos > 0:
+                    self._history_pos -= 1
+                body, _ = self._history[self._history_pos]
+                self.value = body
+                self.cursor_position = len(body)
+                self.placeholder = "Editing previous message..."
+                event.prevent_default()
+        elif event.key == "down" and self._history_pos >= 0:
+            # Browse history forwards
+            if self._history_pos < len(self._history) - 1:
+                self._history_pos += 1
+                body, _ = self._history[self._history_pos]
+                self.value = body
+                self.cursor_position = len(body)
+            else:
+                # Back to draft
+                self._history_pos = -1
+                self.value = self._draft
+                self.cursor_position = len(self._draft)
+                self.placeholder = "Type a message..."
+            event.prevent_default()
+        elif event.key == "escape" and self._history_pos >= 0:
+            # Cancel editing
+            self._history_pos = -1
+            self.value = self._draft
+            self.placeholder = "Type a message..."
+            event.prevent_default()
 
 
 class TypingIndicator(Static):

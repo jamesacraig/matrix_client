@@ -281,7 +281,18 @@ class MainScreen(Screen):
             self._system("Select a room to send messages, or use /help for commands.")
             return
         try:
-            await self.app.matrix.send_message(self._current_room_id, body)
+            if message.edit_event_id:
+                # Editing a previous message
+                await self.app.matrix.send_edit(
+                    self._current_room_id, message.edit_event_id, body
+                )
+            else:
+                event_id = await self.app.matrix.send_message(
+                    self._current_room_id, body
+                )
+                # Record in input history for future editing
+                msg_input = self.query_one("#msg-input", MessageInput)
+                msg_input.record_sent(body, event_id)
         except Exception as e:
             logger.exception("Failed to send message")
             self._system(f"Failed to send: {e}")

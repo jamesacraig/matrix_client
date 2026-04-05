@@ -34,6 +34,7 @@ class RoomSelected(Message):
 class MessageSubmitted(Message):
     """User submitted a message from the input bar."""
 
-    def __init__(self, body: str) -> None:
+    def __init__(self, body: str, edit_event_id: str = "") -> None:
         super().__init__()
         self.body = body
+        self.edit_event_id = edit_event_id

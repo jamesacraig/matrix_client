@@ -252,6 +252,26 @@ class MatrixClient:
             )
         return await self.api.send_message(room_id, body, msgtype=msgtype)
 
+    async def send_edit(
+        self, room_id: str, event_id: str, new_body: str
+    ) -> str:
+        """Send an edit for a previously sent message."""
+        content = {
+            "msgtype": "m.text",
+            "body": f"* {new_body}",
+            "m.new_content": {
+                "msgtype": "m.text",
+                "body": new_body,
+            },
+            "m.relates_to": {
+                "rel_type": "m.replace",
+                "event_id": event_id,
+            },
+        }
+        if self._crypto and await self._room_is_encrypted(room_id):
+            return await self.send_message_encrypted(room_id, content)
+        return await self.api.send_event(room_id, "m.room.message", content)
+
     async def send_message_encrypted(
         self, room_id: str, content: dict
     ) -> str:
