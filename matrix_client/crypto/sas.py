@@ -282,13 +282,15 @@ class SASVerification:
 
 
 def _sas_to_emoji(sas_bytes: bytes) -> list[tuple[str, str]]:
-    """Convert 6 SAS bytes to 7 emoji (6 bits per emoji, 42 bits total)."""
-    # Pack bytes into a big integer
+    """Convert 6 SAS bytes (48 bits) to 7 emoji (6 bits each, top 42 bits).
+
+    The top 42 bits of the 48-bit value are used.
+    Matches vodozemac: shifts 42, 36, 30, 24, 18, 12, 6.
+    """
     num = int.from_bytes(sas_bytes, "big")
-    # Extract 7 groups of 6 bits
     emoji = []
     for i in range(7):
-        shift = (6 - i) * 6
+        shift = 42 - i * 6
         index = (num >> shift) & 0x3F
         emoji.append(SAS_EMOJI[index])
     return emoji
