@@ -48,7 +48,7 @@ class RoomList(ListView):
         # Status window is always first
         self._room_ids.append(STATUS_ROOM_ID)
         self.append(ListItem(
-            Label("[Status]"),
+            Label("  Status", markup=True),
             id=f"room-g{gen}-0",
         ))
         for room_id, room in sorted(
