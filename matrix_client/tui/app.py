@@ -8,7 +8,7 @@ import os
 from textual.app import App
 
 from matrix_client.client import MatrixClient
-from matrix_client.tui.screens import LoginScreen, MainScreen
+from matrix_client.tui.screens import LoadingScreen, LoginScreen, MainScreen
 
 _LOG_FILE = os.environ.get("MATRIX_LOG", "matrix_tui.log")
 
@@ -52,13 +52,19 @@ class MatrixTUI(App):
         homeserver = self.default_homeserver
 
         if user and password:
+            loading = LoadingScreen()
+            self.push_screen(loading)
             try:
                 self.matrix_homeserver = homeserver
-                await self.do_login(user, password)
+                await self.do_login(
+                    user, password, on_status=loading.set_status
+                )
+                self.pop_screen()
                 self.push_screen(MainScreen())
                 return
             except Exception:
                 logger.exception("Auto-login from env vars failed")
+                self.pop_screen()
 
         self.push_screen(LoginScreen())
 

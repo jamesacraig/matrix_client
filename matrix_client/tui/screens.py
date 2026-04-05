@@ -30,6 +30,44 @@ from matrix_client.tui.widgets import (
 logger = logging.getLogger(__name__)
 
 
+class LoadingScreen(Screen):
+    """Simple loading screen shown during auto-login."""
+
+    DEFAULT_CSS = """
+    LoadingScreen {
+        align: center middle;
+    }
+    #loading-box {
+        width: 50;
+        height: auto;
+        padding: 2 4;
+        border: solid $accent;
+        background: $surface;
+    }
+    #loading-title {
+        text-align: center;
+        text-style: bold;
+        width: 100%;
+    }
+    #loading-status {
+        text-align: center;
+        width: 100%;
+        color: $text-muted;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="loading-box"):
+            yield Static("Matrix", id="loading-title")
+            yield Label("Connecting...", id="loading-status")
+
+    def set_status(self, text: str) -> None:
+        try:
+            self.query_one("#loading-status", Label).update(text)
+        except Exception:
+            pass
+
+
 class LoginScreen(Screen):
     """Login form: homeserver, username, password."""
 
