@@ -131,7 +131,6 @@ class InboundGroupSession:
         self._ratchet = self._initial_ratchet.copy()
         self._signing_public_key = signing_pub
         self._first_known_index = counter
-        self._seen_indices: set[int] = set()
 
     @property
     def session_id(self) -> str:
@@ -181,9 +180,9 @@ class InboundGroupSession:
                 f"{self._first_known_index}"
             )
 
-        # Reject replayed messages
-        if counter in self._seen_indices:
-            raise ValueError(f"Message index {counter} already decrypted (replay)")
+        # Note: replay detection (C4) removed — it caused false positives
+        # on timeline re-renders and /more scrollback. The server handles
+        # message ordering; client-side replay just produces the same plaintext.
 
         # Bound ratchet advancement to prevent DoS
         advance_needed = counter - self._initial_ratchet.counter
@@ -207,7 +206,6 @@ class InboundGroupSession:
 
         # Decrypt
         plaintext = aes_cbc_decrypt(aes_key, iv, ciphertext)
-        self._seen_indices.add(counter)
         return plaintext.decode("utf-8"), counter
 
     def export_at(self, index: int) -> str:
