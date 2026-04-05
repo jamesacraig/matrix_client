@@ -209,13 +209,19 @@ class MatrixClient:
                     if room and orig_id:
                         for i, old_ev in enumerate(room.timeline):
                             if old_ev.event_id == orig_id:
-                                # Replace with a copy carrying the new content
+                                # Build new content from m.new_content,
+                                # keeping the flag but removing m.relates_to
+                                # so append_event doesn't skip it
+                                new_content = dict(
+                                    ev.content.get("m.new_content", ev.content)
+                                )
+                                new_content["m.new_content"] = new_content.copy()
                                 room.timeline[i] = Event(
                                     event_id=old_ev.event_id,
                                     type=old_ev.type,
                                     sender=old_ev.sender,
                                     room_id=old_ev.room_id,
-                                    content=ev.content,
+                                    content=new_content,
                                     origin_server_ts=old_ev.origin_server_ts,
                                     state_key=old_ev.state_key,
                                     unsigned=old_ev.unsigned,
