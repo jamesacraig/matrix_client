@@ -1,6 +1,6 @@
 # matrix-client
 
-A Python Matrix client with pluggable frontends and pure-Python E2EE.
+A vibe-coded Python Matrix client with pluggable frontends and pure-Python E2EE. All Claude's work, not mine!
 
 ## Features
 
