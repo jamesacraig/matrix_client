@@ -5,11 +5,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from textual.containers import VerticalScroll
+from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Input, Label, ListItem, ListView, Static
 
 from matrix_client.models import Event, Room
 from matrix_client.tui.messages import MessageSubmitted, RoomSelected
+
+class ScrolledToTop(Message):
+    """Emitted when the timeline scrolls to the top."""
+    pass
 
 STATUS_ROOM_ID = "__status__"
 
@@ -97,8 +102,17 @@ class MessageTimeline(VerticalScroll):
     }
     """
 
+    _loading_more: bool = False
+
+    def on_scroll_up(self) -> None:
+        """Detect scroll to top and emit event."""
+        if self.scroll_y <= 0 and not self._loading_more:
+            self._loading_more = True
+            self.post_message(ScrolledToTop())
+
     def clear_messages(self) -> None:
         """Remove all messages from the timeline."""
+        self._loading_more = False
         self.remove_children()
 
     def append_event(self, event: Event) -> None:

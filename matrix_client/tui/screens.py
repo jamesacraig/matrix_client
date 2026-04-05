@@ -23,6 +23,7 @@ from matrix_client.tui.widgets import (
     MessageTimeline,
     RoomHeader,
     RoomList,
+    ScrolledToTop,
     StatusBar,
     TypingIndicator,
 )
@@ -256,10 +257,19 @@ class MainScreen(Screen):
             header.set_room(room, our_user_id=uid)
             if room:
                 timeline.load_timeline(room.timeline)
+                # Auto-load more if the timeline doesn't fill the screen
+                if len(room.timeline) < 30:
+                    await self._load_more_messages(silent=True)
             else:
                 timeline.clear_messages()
         # Focus the input
         self.query_one("#msg-input", MessageInput).focus()
+
+    async def on_scrolled_to_top(self, message: ScrolledToTop) -> None:
+        """Auto-load older messages when scrolling to top."""
+        if self._current_room_id == STATUS_ROOM_ID:
+            return
+        await self._load_more_messages(silent=True)
 
     async def _show_status_view(self, timeline: MessageTimeline) -> None:
         """Populate the timeline with status info."""
@@ -606,29 +616,29 @@ class MainScreen(Screen):
 
     async def _cmd_more(self, arg: str) -> None:
         """Load older messages from the server."""
+        count = int(arg) if arg and arg.isdigit() else 50
+        await self._load_more_messages(count=count, silent=False)
+
+    async def _load_more_messages(
+        self, count: int = 50, silent: bool = False
+    ) -> None:
+        """Load older messages. If silent, no system messages shown."""
         if self._current_room_id == STATUS_ROOM_ID:
-            self._system("Select a room first.")
+            if not silent:
+                self._system("Select a room first.")
             return
 
         room_id = self._current_room_id
         client = self.app.matrix
 
-        # Get the pagination token
         prev_batch = self._prev_batch.get(room_id)
         if not prev_batch:
-            # Try to get it from the room's sync data
             room = await client.get_room(room_id)
             if not room:
-                self._system("Room not found.")
                 return
-            # Use the sync token as a starting point for backwards pagination
             prev_batch = await client.store.get_sync_token()
             if not prev_batch:
-                self._system("No pagination token available.")
                 return
-
-        count = int(arg) if arg and arg.isdigit() else 50
-        self._system(f"Loading {count} older messages...")
 
         try:
             from matrix_client.models import Event as EventModel
@@ -639,34 +649,39 @@ class MainScreen(Screen):
             end_token = resp.get("end", "")
 
             if not events:
-                self._system("No older messages.")
+                if not silent:
+                    self._system("No older messages.")
                 return
 
-            # Store the pagination token for next /more
             if end_token:
                 self._prev_batch[room_id] = end_token
 
-            # Process events: decrypt and prepend to store
             from matrix_client.store import MemoryStore
-            new_events = []
-            for ev_data in reversed(events):  # reversed: oldest first
+            for ev_data in reversed(events):
                 ev = EventModel.from_dict(ev_data, room_id)
                 ev = client._try_decrypt(ev)
-                new_events.append(ev)
                 if isinstance(client.store, MemoryStore):
                     room = await client.get_room(room_id)
                     if room:
                         room.timeline.insert(0, ev)
 
-            # Re-render timeline
             room = await client.get_room(room_id)
             if room:
                 timeline = self.query_one("#timeline", MessageTimeline)
                 timeline.load_timeline(room.timeline)
+                # Reset loading flag so scroll-to-top can trigger again
+                timeline._loading_more = False
 
-            self._system(f"Loaded {len(events)} older messages.")
+            if not silent:
+                self._system(f"Loaded {len(events)} older messages.")
         except Exception as e:
-            self._system(f"Failed to load messages: {e}")
+            if not silent:
+                self._system(f"Failed to load messages: {e}")
+            # Reset loading flag on error too
+            try:
+                self.query_one("#timeline", MessageTimeline)._loading_more = False
+            except Exception:
+                pass
 
     async def _cmd_devices(self, arg: str) -> None:
         """List all devices for our account."""
