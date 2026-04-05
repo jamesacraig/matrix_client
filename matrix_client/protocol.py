@@ -72,6 +72,7 @@ class MatrixAPI:
     ) -> dict:
         import asyncio as _asyncio
 
+        backoff = 5
         while True:
             response = await self._client.request(
                 method,
@@ -83,11 +84,15 @@ class MatrixAPI:
             )
             if response.status_code == 429:
                 try:
-                    retry_ms = response.json().get("retry_after_ms", 5000)
+                    server_ms = response.json().get("retry_after_ms", 0)
                 except Exception:
-                    retry_ms = 5000
-                # Cap at 30s regardless of what the server says
-                retry_secs = min(retry_ms / 1000, 30)
+                    server_ms = 0
+                # Use server hint if reasonable, otherwise progressive backoff
+                server_secs = server_ms / 1000
+                if 1 <= server_secs <= 60:
+                    retry_secs = server_secs
+                else:
+                    retry_secs = backoff
                 # Countdown so the user sees progress
                 remaining = int(retry_secs)
                 while remaining > 0:
@@ -97,7 +102,11 @@ class MatrixAPI:
                     remaining -= 1
                 if self._on_status:
                     self._on_status("Reconnecting...")
+                # Progressive backoff: 5, 10, 20, 40, 60, 60, ...
+                backoff = min(backoff * 2, 60)
                 continue
+            # Reset backoff on success
+            backoff = 5
             if response.status_code >= 400:
                 raise MatrixAPIError.from_response(response)
             return response.json()
