@@ -102,6 +102,10 @@ class MatrixClient:
                 logger.info(
                     "Restored crypto state, device %s", self._device_id
                 )
+                # Always re-upload device keys so other clients can find us
+                device_keys = self._crypto.get_device_keys_payload()
+                await self.api.upload_keys(device_keys=device_keys)
+                logger.info("Re-uploaded device keys")
                 return resp
 
         resp = await self.api.login(user, password)
